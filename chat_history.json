@@ -1,0 +1,134 @@
+{
+  "chat_1797194271062": {
+    "id": "chat_1797194271062",
+    "title": "i have a fever with cold what medici...",
+    "messages": [
+      {
+        "role": "user",
+        "content": "i have a fever with cold what medicine is good"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know. I don't know. I don't know. I don't know."
+      },
+      {
+        "role": "user",
+        "content": "I have a fever with cold what medicine is good"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know. I don't know. I don't know. I don't know."
+      },
+      {
+        "role": "user",
+        "content": "I have a fever with cold what medicine is good"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know. I don't know. I don't know. I don't know."
+      },
+      {
+        "role": "user",
+        "content": "fever ?"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know."
+      },
+      {
+        "role": "user",
+        "content": "fever? what"
+      },
+      {
+        "role": "assistant",
+        "content": "Aspirin or other medications which reduce the pain and the fever may also be given."
+      },
+      {
+        "role": "user",
+        "content": "how to cure that?"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know."
+      },
+      {
+        "role": "user",
+        "content": "how to cure"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know."
+      },
+      {
+        "role": "user",
+        "content": "how to cure the fever?"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know."
+      },
+      {
+        "role": "user",
+        "content": "what is fever?"
+      },
+      {
+        "role": "assistant",
+        "content": "This disease is most often caused by types 3 and 7."
+      },
+      {
+        "role": "user",
+        "content": "what is dengue?"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know"
+      },
+      {
+        "role": "user",
+        "content": "what is dengueu?"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know"
+      },
+      {
+        "role": "user",
+        "content": "cough?"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know."
+      }
+    ]
+  },
+  "chat_1797228869707": {
+    "id": "chat_1797228869707",
+    "title": "What are the common symptoms of diab...",
+    "messages": [
+      {
+        "role": "user",
+        "content": "What are the common symptoms of diabetes?"
+      },
+      {
+        "role": "assistant",
+        "content": "fatigue and an abnormally high level of glucose in the blood"
+      },
+      {
+        "role": "user",
+        "content": "say it one time"
+      },
+      {
+        "role": "assistant",
+        "content": "I don't know."
+      },
+      {
+        "role": "user",
+        "content": "what is blood?"
+      },
+      {
+        "role": "assistant",
+        "content": "Blood"
+      }
+    ]
+  }
+}
