@@ -1,16 +1,19 @@
-from pathlib import Path
 import logging
 import os
+from pathlib import Path
+
 from dotenv import load_dotenv
-from pinecone import Pinecone, ServerlessSpec
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_pinecone import PineconeVectorStore
-from src.helper import load_pdf_file, text_split, download_hugging_face_embeddings
+from pinecone import Pinecone, ServerlessSpec
+from src.helper import download_hugging_face_embeddings, text_split
 
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 
+DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "Data"
 
-def store_index(data_dir: str = "Data/", index_name: str = "medical-chatbot"):
+
+def store_index(data_dir: str | Path = DEFAULT_DATA_DIR, index_name: str = "medical-chatbot"):
     """Load PDFs, split into chunks, create Pinecone index if needed, and upsert vectors."""
     load_dotenv()
 
@@ -29,8 +32,8 @@ def store_index(data_dir: str = "Data/", index_name: str = "medical-chatbot"):
             metric="cosine",
             spec=ServerlessSpec(
                 cloud="aws",
-                region="us-east-1"
-            )
+                region="us-east-1",
+            ),
         )
 
     index = pc.Index(index_name)
@@ -41,10 +44,17 @@ def store_index(data_dir: str = "Data/", index_name: str = "medical-chatbot"):
         print(f"Index '{index_name}' already has {existing_count} vectors. Skipping upload.", flush=True)
         return PineconeVectorStore.from_existing_index(
             index_name=index_name,
-            embedding=embeddings
+            embedding=embeddings,
         )
 
-    pdf_files = sorted(Path(data_dir).glob("*.pdf"))
+    data_path = Path(data_dir)
+    if not data_path.exists():
+        raise FileNotFoundError(f"Data directory not found: {data_path}")
+
+    pdf_files = sorted(data_path.glob("*.pdf"))
+    if not pdf_files:
+        raise FileNotFoundError(f"No PDF files found in: {data_path}")
+
     vectorstore = PineconeVectorStore(index=index, embedding=embeddings)
 
     for pdf_idx, pdf_path in enumerate(pdf_files, start=1):
@@ -53,7 +63,7 @@ def store_index(data_dir: str = "Data/", index_name: str = "medical-chatbot"):
         chunks = text_split(docs)
         batch_size = 200
         for start in range(0, len(chunks), batch_size):
-            batch = chunks[start:start + batch_size]
+            batch = chunks[start : start + batch_size]
             vectorstore.add_documents(batch)
         print(f"  -> Upserted {len(chunks)} chunks from {pdf_path.name}", flush=True)
 
@@ -63,4 +73,3 @@ def store_index(data_dir: str = "Data/", index_name: str = "medical-chatbot"):
 
 if __name__ == "__main__":
     store_index()
-

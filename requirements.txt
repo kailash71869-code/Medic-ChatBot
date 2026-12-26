@@ -1,6 +1,7 @@
-sentence-transformers==2.2.2
+sentence-transformers>=2.2.2
 langchain
 flask
+waitress
 pypdf
 python-dotenv
 pinecone[grpc]
@@ -8,9 +9,6 @@ langchain-pinecone
 langchain_community
 langchain_google_genai
 langchain_experimental
--e . 
-# Could not map: waitress
-# Could not map: pinecone
 langchain-classic
 langchain-core
 langchain-huggingface
@@ -18,3 +16,4 @@ langchain-text-splitters
 setuptools
 torch
 transformers
+-e .

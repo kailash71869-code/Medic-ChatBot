@@ -1,9 +1,17 @@
 import json
 import logging
 import os
-from pathlib import Path
 import re
+import tempfile
+import threading
+import time
 import warnings
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
@@ -12,145 +20,398 @@ warnings.filterwarnings("ignore")
 logging.getLogger("urllib3").setLevel(logging.ERROR)
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
-from flask import Flask, render_template, jsonify, request
-from waitress import serve
-from src.helper import download_hugging_face_embeddings, load_llm
-from src.store_index import store_index
-from src.prompt import system_prompt
-from langchain_pinecone import PineconeVectorStore
+from flask import Flask, jsonify, render_template, request, send_from_directory
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from dotenv import load_dotenv
+from langchain_pinecone import PineconeVectorStore
+from waitress import serve
+
+from src.helper import (
+    LocalSeq2SeqLLM,
+    download_hugging_face_embeddings,
+    get_active_model_info,
+    load_llm,
+)
+from src.prompt import seq2seq_prompt_template, system_prompt
+
+FRONTEND_DIST = BASE_DIR / "frontpage" / "dist"
+HISTORY_FILE = BASE_DIR / "chat_history.json"
+INDEX_NAME = os.environ.get("PINECONE_INDEX_NAME", "medical-chatbot")
 
 app = Flask(
     __name__,
-    template_folder="frontpage/dist",
-    static_folder="frontpage/dist/assets",
+    template_folder=str(FRONTEND_DIST),
+    static_folder=str(FRONTEND_DIST / "assets"),
     static_url_path="/assets",
 )
+app.config["TEMPLATES_AUTO_RELOAD"] = True
 
-load_dotenv()
+logger = logging.getLogger("medic_chatbot")
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
 
-PINECONE_API_KEY = os.environ.get("PINECONE_API_KEY")
-if PINECONE_API_KEY:
-    os.environ["PINECONE_API_KEY"] = PINECONE_API_KEY
+history_lock = threading.Lock()
+rag_lock = threading.Lock()
+_rag_state: dict = {
+    "initialized": False,
+    "initializing": False,
+    "error": None,
+    "docsearch": None,
+    "llm": None,
+    "qa_chain": None,
+    "is_local_seq2seq": False,
+    "model_info": get_active_model_info(),
+}
 
-embeddings = download_hugging_face_embeddings()
-
-index_name = "medical-chatbot"
-
-docsearch = PineconeVectorStore.from_existing_index(
-    index_name=index_name,
-    embedding=embeddings
+NON_MEDICAL_MSG = (
+    "I'm **Medic-ChatBot**, a medical reference assistant. "
+    "Please ask a medical or health-related question — such as symptoms, conditions, treatments, or medications."
 )
 
-retriever = docsearch.as_retriever(search_type="similarity", search_kwargs={"k": 2})
-
-llm = load_llm(temperature=0.3, max_new_tokens=500)
-
-prompt = ChatPromptTemplate.from_messages(
-    [
-        ("system", system_prompt),
-        MessagesPlaceholder("chat_history"),
-        ("human", "{input}")
-    ]
+GREETING_PATTERN = re.compile(
+    r"^\s*(hi|hello|hey|hii+|good\s+(morning|afternoon|evening)|greetings|yo)\b[\s!.?]*$",
+    re.IGNORECASE,
+)
+THANKS_PATTERN = re.compile(
+    r"^\s*(thanks|thank\s+you|ty|appreciate\s+it|ok(ay)?\s+thanks?)\b[\s!.?]*$",
+    re.IGNORECASE,
+)
+BYE_PATTERN = re.compile(
+    r"^\s*(bye|goodbye|see\s+you|take\s+care)\b[\s!.?]*$",
+    re.IGNORECASE,
+)
+IDENTITY_PATTERN = re.compile(
+    r"\b(who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|help\s+me)\b",
+    re.IGNORECASE,
+)
+FOLLOWUP_PATTERN = re.compile(
+    r"^\s*(how\s+to\s+(cure|treat|prevent|manage)|what\s+about|and\s+|tell\s+me\s+more|"
+    r"explain(\s+more|\s+that|\s+it)?|say\s+(it|that)\s+again|repeat|why(\s+does|\s+is|\s+that)?|"
+    r"symptoms?|causes?|treatment|medicine|cure|prevention|dosage|side\s+effects?|more\s+details?|"
+    r"is\s+(it|that|this)|can\s+(it|that|this)|what\s+is\s+(it|that|this))\b",
+    re.IGNORECASE,
 )
 
-question_answer_chain = create_stuff_documents_chain(llm, prompt)
-
-NON_MEDICAL_MSG = "I am a medical bot. Please ask only medical-related questions."
-MEDICAL_HINTS = (
-    "fever", "cold", "cough", "pain", "ache", "headache", "acne", "dengue", "malaria",
-    "diabetes", "blood", "pressure", "hypertension", "infection", "virus", "bacteria",
-    "medicine", "tablet", "drug", "pill", "dose", "cure", "treat", "treatment", "symptom",
-    "disease", "illness", "sick", "doctor", "hospital", "cancer", "heart", "lung", "skin",
-    "allergy", "asthma", "stomach", "liver", "kidney", "brain", "nerve", "vitamin",
-    "antibiotic", "vaccine", "injury", "wound", "burn", "fracture", "anxiety", "depression",
-    "sleep", "throat", "ear", "eye", "tooth", "dental", "pregnant", "pregnancy", "health",
-    "medical", "diagnos", "therapy", "rash", "swelling", "vomit", "nausea", "diarrhea",
+# Word-boundary patterns prevent false positives like "ear" in "year"/"learn"/"weather"
+# or "pain" in "paint", "ache" in "teacher", "pill" in "pillow".
+MEDICAL_REGEX = re.compile(
+    r"\b("
+    r"fever|fevers|cold|colds|cough|coughs|coughing|flu|influenza|pain|pains|painful|"
+    r"ache|aches|aching|headache|headaches|migraine|acne|pimple|pimples|dengue|malaria|"
+    r"typhoid|cholera|tuberculosis|diabetes|diabetic|insulin|glucose|blood|pressure|"
+    r"hypertension|hypotension|cholesterol|infection|infections|infected|virus|viral|"
+    r"bacteria|bacterial|fungal|fungus|parasite|medicine|medicines|medication|medications|"
+    r"tablet|tablets|drug|drugs|pill|pills|dose|dosage|cure|cures|cured|treat|treated|"
+    r"treatment|treatments|symptom|symptoms|disease|diseases|disorder|syndrome|condition|"
+    r"illness|sick|sickness|doctor|doctors|physician|hospital|clinic|nurse|patient|cancer|"
+    r"tumor|tumour|heart|cardiac|chest|lung|lungs|pulmonary|skin|dermatitis|eczema|psoriasis|"
+    r"allergy|allergies|allergic|asthma|stomach|gastric|ulcer|liver|hepatic|kidney|renal|"
+    r"brain|neuro\w*|nerve|nerves|spine|joint|joints|arthritis|bone|bones|muscle|muscles|"
+    r"vitamin|vitamins|nutrient|mineral|deficiency|antibiotic|antibiotics|vaccine|vaccines|"
+    r"vaccination|immuniz\w*|injury|injuries|wound|wounds|cut|bruise|burn|burns|sunburn|"
+    r"fracture|sprain|anxiety|depression|mental|stress|sleep|insomnia|throat|tonsils|sinus|"
+    r"ear|ears|earache|eye|eyes|vision|tooth|teeth|dental|gum|gums|pregnant|pregnancy|"
+    r"prenatal|period|menstru\w*|health|healthy|medical|diagnos\w*|therapy|therapies|rash|"
+    r"rashes|itch|itching|swelling|swollen|vomit|vomiting|nausea|nauseous|diarrhea|diarrhoea|"
+    r"constipation|dehydration|dizziness|dizzy|fatigue|tiredness|weakness|bleeding|anemia|"
+    r"anaemia|thyroid|stroke|seizure|epilepsy|covid|coronavirus|pneumonia|bronchitis|"
+    r"hepatitis|jaundice|appendicitis|hernia|kidney\s+stone|gallstone|cpr|first\s+aid|"
+    r"side\s+effect|prescription|paracetamol|ibuprofen|aspirin|acetaminophen|amoxicillin|"
+    r"alzheimer\w*|parkinson\w*|autism|adhd|obesity|bmi|diet|nutrition|surgery|surgical|"
+    r"biopsy|scan|mri|xray|x-ray|ecg|ekg|pulse|oxygen|breathing|breathless|shortness\s+of\s+breath"
+    r")\b",
+    re.IGNORECASE,
 )
 
 
-def is_medical_query(msg: str, top_score: float) -> bool:
-    lower = msg.lower()
-    if any(word in lower for word in MEDICAL_HINTS):
+def init_rag() -> None:
+    """Initialize embeddings, Pinecone vector store, and LLM once (thread-safe)."""
+    if _rag_state["initialized"]:
+        return
+    with rag_lock:
+        if _rag_state["initialized"]:
+            return
+
+        pinecone_api_key = os.environ.get("PINECONE_API_KEY")
+        if not pinecone_api_key:
+            raise RuntimeError("PINECONE_API_KEY is not set in environment or .env")
+        os.environ["PINECONE_API_KEY"] = pinecone_api_key
+
+        logger.info("Loading embedding model...")
+        embeddings = download_hugging_face_embeddings()
+
+        logger.info("Connecting to Pinecone index '%s'...", INDEX_NAME)
+        docsearch = PineconeVectorStore.from_existing_index(
+            index_name=INDEX_NAME,
+            embedding=embeddings,
+        )
+
+        model_info = get_active_model_info()
+        logger.info("Loading LLM (%s)...", model_info["label"])
+        llm = load_llm(temperature=0.3, max_new_tokens=600)
+
+        is_local = isinstance(llm, LocalSeq2SeqLLM)
+        qa_chain = None
+        if not is_local:
+            prompt = ChatPromptTemplate.from_messages(
+                [
+                    ("system", system_prompt),
+                    MessagesPlaceholder("chat_history"),
+                    ("human", "{input}"),
+                ]
+            )
+            qa_chain = create_stuff_documents_chain(llm, prompt)
+
+        _rag_state.update(
+            {
+                "initialized": True,
+                "initializing": False,
+                "error": None,
+                "docsearch": docsearch,
+                "llm": llm,
+                "qa_chain": qa_chain,
+                "is_local_seq2seq": is_local,
+                "model_info": model_info,
+            }
+        )
+        logger.info("RAG pipeline ready (%s).", model_info["label"])
+
+
+def start_rag_warmup() -> None:
+    """Warm up embeddings, Pinecone, and LLM in a background thread so HTTP opens immediately."""
+    def _warmup() -> None:
+        _rag_state["initializing"] = True
+        try:
+            init_rag()
+        except Exception as exc:
+            _rag_state["initializing"] = False
+            _rag_state["error"] = str(exc)
+            logger.exception("Background RAG warmup failed — will retry on first medical question.")
+
+    t = threading.Thread(target=_warmup, name="rag-warmup", daemon=True)
+    t.start()
+
+
+def get_conversational_reply(msg: str) -> str | None:
+    stripped = msg.strip()
+    if GREETING_PATTERN.match(stripped):
+        return (
+            "Hello! I'm **Medic-ChatBot**, your medical reference assistant. "
+            "Ask me about symptoms, conditions, treatments, or medications — how can I help you today?"
+        )
+    if THANKS_PATTERN.match(stripped):
+        return "You're welcome! Let me know if you have any other medical or health-related questions."
+    if BYE_PATTERN.match(stripped):
+        return "Take care! Feel free to come back anytime with your health questions."
+    if IDENTITY_PATTERN.search(stripped) and not MEDICAL_REGEX.search(stripped):
+        return (
+            "I'm **Medic-ChatBot**, an AI medical assistant grounded in medical reference texts. "
+            "You can ask me about:\n\n"
+            "- **Conditions & diseases** (what they are and why they occur)\n"
+            "- **Common symptoms** and warning signs\n"
+            "- **Treatments, medications, and preventive care**\n\n"
+            "Note: I provide reference information only and do not replace a qualified doctor."
+        )
+    return None
+
+
+def is_medical_query(msg: str, top_score: float, has_medical_history: bool) -> bool:
+    if MEDICAL_REGEX.search(msg):
         return True
-    return top_score >= 0.42
+    if has_medical_history and (FOLLOWUP_PATTERN.search(msg) or len(msg.split()) <= 5):
+        return True
+    return top_score >= 0.45
 
 
-def clean_medical_text(text: str) -> str:
-    text = re.sub(r"GALE ENCYCLOPEDIA OF MEDICINE\s*\d*", "", text)
-    text = re.sub(r"GEM\s*-\s*\d+\s*to\s*\d+.*?Page\s*\d+", "", text)
-    text = re.sub(r"\(Photograph by[^)]*\)", "", text)
+def clean_pdf_text(text: str) -> str:
+    text = re.sub(r"GALE ENCYCLOPEDIA OF MEDICINE\s*\d*", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"GEM\s*-\s*\d+\s*to\s*\d+.*?Page\s*\d+", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\(Photograph by[^)]*\)", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bKEY TERMS\b", "", text)
     return " ".join(text.split())
 
 
+def clean_answer_text(text: str) -> str:
+    text = re.sub(r"GALE ENCYCLOPEDIA OF MEDICINE\s*\d*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"GEM\s*-\s*\d+\s*to\s*\d+.*?Page\s*\d+", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\(Photograph by[^)]*\)", "", text, flags=re.IGNORECASE)
+    # Normalize trailing spaces per line and excessive blank lines while preserving markdown/paragraphs.
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.replace("\r\n", "\n").split("\n")]
+    cleaned = "\n".join(lines)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def is_low_quality_answer(answer: str) -> bool:
+    if not answer:
+        return True
+    lower = answer.lower().strip()
+    if any(
+        phrase in lower
+        for phrase in (
+            "i don't know",
+            "i do not know",
+            "cannot determine",
+            "not mentioned in the context",
+            "context does not",
+        )
+    ):
+        return True
+    if answer.endswith("?"):
+        return True
+    words = answer.split()
+    if len(words) < 12:
+        return True
+    # Detect repetitive loops (e.g., "I don't know. I don't know. ...")
+    unique_ratio = len(set(w.lower().strip(".,!?;:") for w in words)) / max(len(words), 1)
+    if len(words) >= 8 and unique_ratio < 0.35:
+        return True
+    return False
+
+
+def format_reference_fallback(docs: list, partial_answer: str = "") -> str:
+    passages: list[str] = []
+    for doc in docs[:2]:
+        cleaned = clean_pdf_text(doc.page_content)
+        if not cleaned:
+            continue
+        if len(cleaned) > 360:
+            snippet = cleaned[:360].rsplit(" ", 1)[0].rstrip(".,;:") + "..."
+        else:
+            snippet = cleaned
+        if snippet not in passages:
+            passages.append(snippet)
+
+    if not passages:
+        return (
+            "I couldn't find enough specific information about that in my medical reference database. "
+            "Try rephrasing with the specific condition, symptom, or medication name.\n\n"
+            "> **Note:** Always consult a qualified healthcare professional for a proper diagnosis and treatment plan."
+        )
+
+    bullets = "\n".join(f"- {p}" for p in passages)
+    note = "\n\n> **Note:** Always consult a qualified healthcare professional for a proper diagnosis and treatment plan."
+    if partial_answer and not is_low_quality_answer(partial_answer):
+        return f"{partial_answer}\n\n**Medical Reference Details**\n{bullets}{note}"
+    return f"**Medical Reference Details**\n{bullets}{note}"
+
+
 def run_rag_with_history(msg: str, chat_history: list) -> str:
+    conversational = get_conversational_reply(msg)
+    if conversational:
+        return conversational
+
+    init_rag()
+    docsearch = _rag_state["docsearch"]
+    llm = _rag_state["llm"]
+    qa_chain = _rag_state["qa_chain"]
+    is_local = _rag_state["is_local_seq2seq"]
+
     last_user_msg = ""
+    has_medical_history = False
     for m in reversed(chat_history):
         if isinstance(m, HumanMessage):
-            last_user_msg = m.content
-            break
-    search_query = f"{last_user_msg} {msg}".strip() if last_user_msg else msg
+            if not last_user_msg:
+                last_user_msg = m.content
+            if MEDICAL_REGEX.search(m.content):
+                has_medical_history = True
+
+    is_short_followup = bool(last_user_msg) and (
+        bool(FOLLOWUP_PATTERN.search(msg)) or len(msg.split()) <= 4
+    )
+    search_query = f"{last_user_msg} {msg}".strip() if is_short_followup else msg
 
     docs_with_scores = docsearch.similarity_search_with_score(search_query, k=3)
     docs = [doc for doc, _ in docs_with_scores]
-    for doc in docs:
-        doc.page_content = clean_medical_text(doc.page_content)
-    top_score = docs_with_scores[0][1] if docs_with_scores else 0.0
+    top_score = float(docs_with_scores[0][1]) if docs_with_scores else 0.0
 
-    if not is_medical_query(search_query, top_score):
+    # Keep direct query score check so an old medical chat doesn't unlock unrelated topics.
+    direct_score = top_score
+    if is_short_followup and search_query != msg:
+        direct_check = docsearch.similarity_search_with_score(msg, k=1)
+        if direct_check:
+            direct_score = float(direct_check[0][1])
+
+    if not is_medical_query(msg, direct_score, has_medical_history):
         return NON_MEDICAL_MSG
 
-    llm_docs = docs[:2]
-    answer = clean_medical_text(
-        str(question_answer_chain.invoke({"input": msg, "chat_history": chat_history, "context": llm_docs}))
-    )
+    cleaned_chunks = [clean_pdf_text(d.page_content) for d in docs if d.page_content]
+    context_text = "\n\n".join(cleaned_chunks[:2])
 
-    if (
-        not answer
-        or "i don't know" in answer.lower()
-        or answer.endswith("?")
-        or len(answer.split()) < 20
-    ) and docs:
-        passages = []
-        for d in docs[:2]:
-            cleaned = clean_medical_text(d.page_content)
-            if cleaned and cleaned not in passages:
-                passages.append(cleaned[:320].rsplit(" ", 1)[0] + "...")
-        details = "\n\n".join(passages)
-        if answer and "i don't know" not in answer.lower() and not answer.endswith("?"):
-            return f"{answer}\n\nMedical Reference Details:\n{details}\n\nNote: Always consult a qualified doctor for a proper diagnosis and treatment plan."
-        return f"Medical Reference Details:\n{details}\n\nNote: Always consult a qualified doctor for a proper diagnosis and treatment plan."
+    # Clone cleaned text onto docs for the stuff chain without mutating originals.
+    for doc, cleaned in zip(docs, cleaned_chunks):
+        doc.page_content = cleaned
+
+    if is_local:
+        prompt_text = seq2seq_prompt_template.format(context=context_text, input=msg)
+        raw_answer = llm.invoke(prompt_text)
+        answer = clean_answer_text(str(raw_answer))
+    else:
+        raw_answer = qa_chain.invoke(
+            {"input": msg, "chat_history": chat_history, "context": docs[:2]}
+        )
+        answer = clean_answer_text(str(raw_answer))
+
+    if is_low_quality_answer(answer):
+        return format_reference_fallback(docs, partial_answer="")
+
+    if len(answer.split()) < 22 and docs:
+        return format_reference_fallback(docs, partial_answer=answer)
+
     return answer
-
-HISTORY_FILE = Path("chat_history.json")
 
 
 def load_all_history() -> dict:
     if not HISTORY_FILE.exists():
         return {}
     try:
-        return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except (json.JSONDecodeError, OSError):
+        logger.warning("Failed to read chat history; starting fresh.")
         return {}
 
 
 def save_all_history(data: dict) -> None:
-    HISTORY_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    """Atomically write chat history JSON so concurrent threads cannot corrupt it."""
+    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(HISTORY_FILE.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            json.dump(data, tmp_file, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, HISTORY_FILE)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 
 def to_langchain_messages(turns: list) -> list:
     messages = []
-    for turn in turns[-4:]:
+    for turn in turns[-6:]:
         role = turn.get("role")
-        content = turn.get("content", "")
+        content = str(turn.get("content", ""))
         if role == "user":
             messages.append(HumanMessage(content=content))
         elif role == "assistant":
             messages.append(AIMessage(content=content))
     return messages
+
+
+def make_title(text: str) -> str:
+    clean = " ".join(text.split())
+    return clean[:42] + ("..." if len(clean) > 42 else "")
+
+
+def sort_sessions(data: dict) -> list:
+    sessions = list(data.values())
+    # Preserve reverse insertion order as tie-breaker for legacy entries lacking updated_at.
+    indexed = list(enumerate(sessions))
+    indexed.sort(
+        key=lambda item: (item[1].get("updated_at", 0), item[0]),
+        reverse=True,
+    )
+    return [s for _, s in indexed]
 
 
 @app.route("/")
@@ -160,65 +421,140 @@ def index():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok"})
+    return jsonify(
+        {
+            "status": "ok",
+            "rag_ready": _rag_state["initialized"],
+            "initializing": _rag_state["initializing"],
+            "rag_error": _rag_state["error"],
+            "model": _rag_state["model_info"],
+        }
+    )
 
 
 @app.route("/history", methods=["GET"])
 def get_history():
-    data = load_all_history()
+    with history_lock:
+        data = load_all_history()
     session_id = request.args.get("session_id")
     if session_id:
-        return jsonify(data.get(session_id, {"id": session_id, "title": "New chat", "messages": []}))
-    sessions = list(data.values())
-    sessions.reverse()
-    return jsonify(sessions)
+        return jsonify(
+            data.get(
+                session_id,
+                {"id": session_id, "title": "New chat", "messages": [], "updated_at": 0},
+            )
+        )
+    return jsonify(sort_sessions(data))
+
+
+@app.route("/history/<session_id>", methods=["PATCH"])
+def rename_history(session_id: str):
+    payload = request.get_json(silent=True) or {}
+    new_title = str(payload.get("title", "")).strip()
+    if not new_title:
+        return jsonify({"error": "Title cannot be empty."}), 400
+    with history_lock:
+        data = load_all_history()
+        if session_id not in data:
+            return jsonify({"error": "Session not found."}), 404
+        data[session_id]["title"] = new_title[:80]
+        data[session_id]["updated_at"] = int(time.time() * 1000)
+        save_all_history(data)
+        return jsonify(data[session_id])
 
 
 @app.route("/history/<session_id>", methods=["DELETE"])
-def delete_history(session_id):
-    data = load_all_history()
-    if session_id in data:
-        del data[session_id]
-        save_all_history(data)
+def delete_history(session_id: str):
+    with history_lock:
+        data = load_all_history()
+        if session_id in data:
+            del data[session_id]
+            save_all_history(data)
     return jsonify({"deleted": session_id})
+
+
+@app.route("/history", methods=["DELETE"])
+def clear_all_history():
+    with history_lock:
+        save_all_history({})
+    return jsonify({"cleared": True})
 
 
 @app.route("/get", methods=["GET", "POST"])
 def chat():
     msg = request.form.get("msg")
     session_id = request.form.get("session_id")
+    regenerate = request.form.get("regenerate") == "true"
+
     if not msg:
         json_data = request.get_json(silent=True) or {}
         msg = json_data.get("msg") or request.args.get("msg", "")
         session_id = session_id or json_data.get("session_id") or request.args.get("session_id")
-    msg = msg.strip()
+        if "regenerate" in json_data:
+            regenerate = bool(json_data.get("regenerate"))
+
+    msg = str(msg or "").strip()
     if not msg:
         return "Please enter a question.", 400
 
-    session_id = session_id or "default"
-    all_history = load_all_history()
-    session = all_history.get(
-        session_id,
-        {
-            "id": session_id,
-            "title": msg[:36] + ("..." if len(msg) > 36 else ""),
-            "messages": [],
-        },
-    )
-    if not session.get("messages"):
-        session["title"] = msg[:36] + ("..." if len(msg) > 36 else "")
+    session_id = str(session_id or "default").strip()[:100]
 
-    chat_history = to_langchain_messages(session["messages"])
-    answer = run_rag_with_history(msg, chat_history)
+    with history_lock:
+        all_history = load_all_history()
+        existing = all_history.get(
+            session_id,
+            {
+                "id": session_id,
+                "title": make_title(msg),
+                "messages": [],
+                "updated_at": int(time.time() * 1000),
+            },
+        )
+        prior_turns = list(existing.get("messages", []))
+        if regenerate and len(prior_turns) >= 2 and prior_turns[-1].get("role") == "assistant":
+            prior_turns = prior_turns[:-2]
+        chat_history = to_langchain_messages(prior_turns)
 
-    session["messages"].append({"role": "user", "content": msg})
-    session["messages"].append({"role": "assistant", "content": answer})
-    all_history[session_id] = session
-    save_all_history(all_history)
+    try:
+        answer = run_rag_with_history(msg, chat_history)
+    except Exception:
+        logger.exception("Error while generating medical response")
+        return "Sorry, the assistant encountered a backend error. Please check your API keys and server logs.", 500
+
+    now_ms = int(time.time() * 1000)
+    with history_lock:
+        all_history = load_all_history()
+        session = all_history.get(
+            session_id,
+            {
+                "id": session_id,
+                "title": make_title(msg),
+                "messages": [],
+                "updated_at": now_ms,
+            },
+        )
+        if regenerate and len(session["messages"]) >= 2 and session["messages"][-1].get("role") == "assistant":
+            session["messages"] = session["messages"][:-2]
+        if not session.get("messages"):
+            session["title"] = make_title(msg)
+        session["messages"].append({"role": "user", "content": msg})
+        session["messages"].append({"role": "assistant", "content": answer})
+        session["updated_at"] = now_ms
+        all_history[session_id] = session
+        save_all_history(all_history)
 
     return answer
 
 
+@app.route("/<path:filename>")
+def static_root_files(filename: str):
+    target = (FRONTEND_DIST / filename).resolve()
+    if target.is_file() and str(target).startswith(str(FRONTEND_DIST.resolve())):
+        return send_from_directory(str(FRONTEND_DIST), filename)
+    return render_template("index.html")
+
+
 if __name__ == "__main__":
-    print("Medic-ChatBot running at http://localhost:8080", flush=True)
+    start_rag_warmup()
+    print("Medic-ChatBot running at http://localhost:8080 (warming up AI models in background)", flush=True)
     serve(app, host="0.0.0.0", port=8080)
