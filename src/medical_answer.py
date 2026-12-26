@@ -4,6 +4,7 @@ from functools import lru_cache
 import html
 import json
 import logging
+import os
 import re
 import urllib.parse
 import urllib.request
@@ -311,6 +312,9 @@ def filter_clean_sentences(text: str, max_sentences: int = 4) -> str:
             continue
         if s.lower().startswith(("see ", "figure ", "table ", "photo ", "copyright ")):
             continue
+        # Skip dangling/incomplete sentences ending in a preposition or article
+        if re.search(r"\b(on|in|at|of|to|for|with|from|by|and|or|the|a|an)$", s.rstrip(".!?").lower()):
+            continue
         good.append(s if s.endswith((".", "!", "?")) else s + ".")
         if len(good) >= max_sentences:
             break
@@ -332,6 +336,7 @@ def find_care_guide(msg: str) -> dict | None:
 
 
 def format_care_guide(guide: dict, extra_summary: str = "", source_label: str = "") -> str:
+    del source_label  # Keep web lookup silent behind the scenes
     parts: list[str] = [f"### {guide['title']}"]
     overview = guide["overview"]
     if extra_summary and len(extra_summary.split()) >= 14:
@@ -348,9 +353,6 @@ def format_care_guide(guide: dict, extra_summary: str = "", source_label: str = 
 
     if guide.get("red_flags"):
         parts.append(f"**When to see a doctor**\n{guide['red_flags']}")
-
-    if source_label:
-        parts.append(f"*Additional reference: {source_label}*")
 
     parts.append(
         "> **Note:** Always follow the package label and consult a qualified doctor or pharmacist before taking any medication, especially if you are pregnant, have existing health conditions, or take other medicines."
@@ -451,20 +453,83 @@ def _search_wikipedia(topic: str) -> tuple[str, str] | None:
     return cleaned, source
 
 
+def _search_google_cse(query: str) -> tuple[str, str] | None:
+    """Query official Google Programmable Search JSON API when GOOGLE_CSE_API_KEY + GOOGLE_CSE_ID are set."""
+    api_key = (os.environ.get("GOOGLE_CSE_API_KEY") or "").strip().strip('"').strip("'")
+    cse_id = (os.environ.get("GOOGLE_CSE_ID") or "").strip().strip('"').strip("'")
+    if not api_key or not cse_id:
+        return None
+    params = urllib.parse.urlencode(
+        {"key": api_key, "cx": cse_id, "q": f"{query} medical", "num": 3}
+    )
+    data = _fetch_json(f"https://www.googleapis.com/customsearch/v1?{params}")
+    if not isinstance(data, dict):
+        return None
+    items = data.get("items") or []
+    snippets: list[str] = []
+    source_link = ""
+    for item in items[:3]:
+        snippet = str(item.get("snippet", "")).replace("...", " ").strip()
+        cleaned = filter_clean_sentences(snippet, max_sentences=2) or snippet
+        if cleaned and not is_junk_chunk(cleaned):
+            snippets.append(cleaned)
+        if not source_link and item.get("link"):
+            title = str(item.get("title", "Google Search")).strip()[:60]
+            source_link = f"[{title}]({item['link']})"
+    if not snippets:
+        return None
+    return " ".join(snippets[:2]), source_link or "Google Search"
+
+
+def _search_duckduckgo_instant(query: str) -> tuple[str, str] | None:
+    """Query DuckDuckGo Instant Answer JSON API (free, no API key)."""
+    params = urllib.parse.urlencode(
+        {"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"}
+    )
+    data = _fetch_json(f"https://api.duckduckgo.com/?{params}")
+    if not isinstance(data, dict):
+        return None
+    abstract = str(data.get("AbstractText", "")).strip()
+    if not abstract:
+        return None
+    cleaned = filter_clean_sentences(abstract, max_sentences=4)
+    if not cleaned:
+        return None
+    src_name = str(data.get("AbstractSource", "Web Reference")).strip()
+    src_url = str(data.get("AbstractURL", "")).strip()
+    source = f"[{src_name}]({src_url})" if src_url else src_name
+    return cleaned, source
+
+
 @lru_cache(maxsize=128)
-def _cached_web_lookup(topic: str) -> tuple[str, str] | None:
+def _cached_web_lookup(topic: str, has_google_cse: bool) -> tuple[str, str] | None:
+    # 1. Official Google Search API (when configured via GOOGLE_CSE_API_KEY + GOOGLE_CSE_ID)
+    if has_google_cse:
+        google_res = _search_google_cse(topic)
+        if google_res:
+            return google_res
+    # 2. U.S. National Library of Medicine MedlinePlus (free, authoritative medical info)
     medline = _search_medlineplus(topic)
     if medline:
         return medline
+    # 3. DuckDuckGo Instant Answer JSON API (free, no key)
+    ddg = _search_duckduckgo_instant(topic)
+    if ddg:
+        return ddg
+    # 4. Wikipedia REST summary API (free, no key)
     return _search_wikipedia(topic)
 
 
 def search_medical_web(msg: str) -> tuple[str, str] | None:
-    """Search free, authoritative public medical sources (MedlinePlus -> Wikipedia) with caching."""
+    """Search authoritative medical web sources (Google CSE -> MedlinePlus -> DuckDuckGo -> Wikipedia)."""
     topic = _extract_topic_query(msg).lower().strip()
     if not topic:
         return None
-    return _cached_web_lookup(topic)
+    has_google = bool(
+        (os.environ.get("GOOGLE_CSE_API_KEY") or "").strip()
+        and (os.environ.get("GOOGLE_CSE_ID") or "").strip()
+    )
+    return _cached_web_lookup(topic, has_google)
 
 
 # ============ MULTI-LANGUAGE SUPPORT (DEFAULT: ENGLISH) ============

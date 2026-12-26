@@ -368,7 +368,7 @@ def is_low_quality_answer(answer: str) -> bool:
 def format_chatgpt_fallback(msg: str, docs: list, web_result: tuple[str, str] | None, partial_answer: str = "") -> str:
     """Always return a clean, ChatGPT-like structured medical answer — never addresses/citations."""
     guide = find_care_guide(msg)
-    web_summary, web_source = web_result if web_result else ("", "")
+    web_summary = web_result[0] if web_result else ""
 
     if guide:
         extra = ""
@@ -376,7 +376,7 @@ def format_chatgpt_fallback(msg: str, docs: list, web_result: tuple[str, str] | 
             extra = web_summary
         elif partial_answer and not is_low_quality_answer(partial_answer):
             extra = partial_answer
-        return format_care_guide(guide, extra_summary=extra, source_label=web_source)
+        return format_care_guide(guide, extra_summary=extra)
 
     sections: list[str] = []
     main_text = ""
@@ -400,9 +400,7 @@ def format_chatgpt_fallback(msg: str, docs: list, web_result: tuple[str, str] | 
 
     sections.append(main_text)
     if web_summary and web_summary not in main_text:
-        sections.append(f"**Additional Medical Summary**\n{web_summary}")
-    if web_source:
-        sections.append(f"*Source: {web_source}*")
+        sections.append(web_summary)
     sections.append(
         "> **Note:** Always consult a qualified doctor or pharmacist for a proper diagnosis, safe dosing, and personalized treatment plan."
     )
@@ -554,10 +552,9 @@ def run_rag_with_history(msg: str, chat_history: list, preferred_lang: str = "en
         final = format_chatgpt_fallback(effective_msg, clean_docs, web_result, partial_answer="")
     elif len(answer.split()) < 22:
         final = format_chatgpt_fallback(effective_msg, clean_docs, web_result, partial_answer=answer)
-    elif web_result and web_result[1] and is_local:
+    elif is_local:
         final = (
             f"{answer}\n\n"
-            f"*Source: {web_result[1]}*\n\n"
             "> **Note:** Always consult a qualified doctor or pharmacist for a proper diagnosis and treatment plan."
         )
     else:
