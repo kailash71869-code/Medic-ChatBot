@@ -10,6 +10,8 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+from src.cache import WEB_CACHE_TTL, cache
+
 logger = logging.getLogger("medic_chatbot.medical")
 
 USER_AGENT = "Medic-ChatBot/1.0 (https://github.com/kailash71869-code/Medic-ChatBot)"
@@ -521,7 +523,7 @@ def _cached_web_lookup(topic: str, has_google_cse: bool) -> tuple[str, str] | No
 
 
 def search_medical_web(msg: str) -> tuple[str, str] | None:
-    """Search authoritative medical web sources (Google CSE -> MedlinePlus -> DuckDuckGo -> Wikipedia)."""
+    """Search authoritative medical web sources with Redis/in-memory caching."""
     topic = _extract_topic_query(msg).lower().strip()
     if not topic:
         return None
@@ -529,7 +531,14 @@ def search_medical_web(msg: str) -> tuple[str, str] | None:
         (os.environ.get("GOOGLE_CSE_API_KEY") or "").strip()
         and (os.environ.get("GOOGLE_CSE_ID") or "").strip()
     )
-    return _cached_web_lookup(topic, has_google)
+    cache_key = f"web:{int(has_google)}:{topic}"
+    cached = cache.get_json(cache_key)
+    if isinstance(cached, list) and len(cached) == 2:
+        return str(cached[0]), str(cached[1])
+    result = _cached_web_lookup(topic, has_google)
+    if result:
+        cache.set_json(cache_key, [result[0], result[1]], WEB_CACHE_TTL)
+    return result
 
 
 # ============ MULTI-LANGUAGE SUPPORT (DEFAULT: ENGLISH) ============

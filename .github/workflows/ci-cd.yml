@@ -190,6 +190,17 @@ jobs:
           assert tr.status_code == 200 and "learned_pairs" in tr.get_json()
           ts = auth_client.get("/admin/training-stats", environ_base={"REMOTE_ADDR": "127.0.0.1"})
           assert ts.status_code == 200
+
+          # Cache & rate limiter smoke test (Redis with automatic memory fallback)
+          from src.cache import CacheManager
+          cm = CacheManager("")
+          cm.set_json("answer:test", "ok", 60)
+          assert cm.get_json("answer:test") == "ok"
+          cm.delete_prefix("answer:")
+          assert cm.get_json("answer:test") is None
+          assert cm.allow_request("ci", limit=2, window_seconds=60)
+          assert cm.allow_request("ci", limit=2, window_seconds=60)
+          assert not cm.allow_request("ci", limit=2, window_seconds=60)
           print("Backend CI smoke tests passed!")
           EOF
 

@@ -2,6 +2,7 @@ sentence-transformers>=2.2.2
 langchain
 flask
 waitress
+redis>=5.0.0
 pypdf
 python-dotenv
 pinecone[grpc]>=6.0.0,<8.0.0

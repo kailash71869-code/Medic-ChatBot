@@ -31,6 +31,7 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_pinecone import PineconeVectorStore
 from waitress import serve
 
+from src.cache import ANSWER_CACHE_TTL, cache
 from src.helper import (
     LocalSeq2SeqLLM,
     download_hugging_face_embeddings,
@@ -100,7 +101,6 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(m
 history_lock = threading.Lock()
 users_lock = threading.Lock()
 rag_lock = threading.Lock()
-cache_lock = threading.Lock()
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PHONE_STRIP_REGEX = re.compile(r"[\s\-().]+")
@@ -407,23 +407,15 @@ def format_chatgpt_fallback(msg: str, docs: list, web_result: tuple[str, str] | 
     return "\n\n".join(sections)
 
 
-_answer_cache: dict[str, str] = {}
-_ANSWER_CACHE_MAX = 128
-
-
 def _get_cached_answer(msg: str, lang: str = "en") -> str | None:
-    key = f"{lang}::" + " ".join(msg.lower().split())
-    with cache_lock:
-        return _answer_cache.get(key)
+    key = f"answer:{lang}::" + " ".join(msg.lower().split())
+    value = cache.get_json(key)
+    return value if isinstance(value, str) else None
 
 
 def _set_cached_answer(msg: str, answer: str, lang: str = "en") -> None:
-    key = f"{lang}::" + " ".join(msg.lower().split())
-    with cache_lock:
-        if len(_answer_cache) >= _ANSWER_CACHE_MAX:
-            oldest = next(iter(_answer_cache))
-            _answer_cache.pop(oldest, None)
-        _answer_cache[key] = answer
+    key = f"answer:{lang}::" + " ".join(msg.lower().split())
+    cache.set_json(key, answer, ANSWER_CACHE_TTL)
 
 
 def _finalize_language(text: str, target_lang: str, is_local: bool) -> str:
@@ -684,6 +676,7 @@ def health():
             "initializing": _rag_state["initializing"],
             "rag_error": _rag_state["error"],
             "model": _rag_state["model_info"],
+            "cache": cache.status(),
         }
     )
 
@@ -832,9 +825,8 @@ def admin_train_history():
     upsert_pinecone = bool(payload.get("upsert_pinecone", False))
     try:
         stats = train_from_history_file(HISTORY_FILE, LEARNED_QA_FILE, upsert_pinecone=upsert_pinecone)
-        # Clear cached answers thread-safely so newly learned entries take effect right away
-        with cache_lock:
-            _answer_cache.clear()
+        # Clear cached answers (Redis or memory) so newly learned entries take effect right away
+        cache.delete_prefix("answer:")
         return jsonify(stats)
     except Exception:
         logger.exception("Failed to train from chat history")
@@ -915,6 +907,10 @@ def clear_all_history():
 
 @app.route("/get", methods=["GET", "POST"])
 def chat():
+    client_ip = request.remote_addr or "unknown"
+    if not cache.allow_request(f"chat:{client_ip}", limit=60, window_seconds=60):
+        return "Too many requests. Please wait a moment and try again.", 429
+
     msg = request.form.get("msg")
     session_id = request.form.get("session_id")
     regenerate = request.form.get("regenerate") == "true"
