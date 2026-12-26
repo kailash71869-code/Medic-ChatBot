@@ -1,0 +1,151 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  frontend-ci:
+    name: Frontend Build (TypeScript + Vite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontpage
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontpage/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check and build frontend
+        run: npm run build
+
+      - name: Upload frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontpage/dist
+          retention-days: 7
+
+  backend-ci:
+    name: Backend Checks (Python + Flask)
+    runs-on: ubuntu-latest
+    env:
+      HISTORY_FILE: /tmp/ci_chat_history.json
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Syntax check Python files
+        run: python -m py_compile app.py src/helper.py src/prompt.py src/store_index.py template.py
+
+      - name: Install CPU PyTorch and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -r requirements.txt
+
+      - name: Run backend unit and route smoke tests
+        run: |
+          python - <<'EOF'
+          import app as m
+
+          # Medical filter checks (no false-positive substrings)
+          assert not m.is_medical_query("What year is it?", 0.1, False)
+          assert not m.is_medical_query("How to learn Python?", 0.1, False)
+          assert not m.is_medical_query("Tell me about the weather", 0.1, False)
+          assert not m.is_medical_query("Who is the president of France?", 0.1, True)
+          assert m.is_medical_query("I have a fever and earache", 0.1, False)
+          assert m.is_medical_query("What are symptoms of diabetes?", 0.1, False)
+          assert m.is_medical_query("how to cure that?", 0.1, True)
+
+          # Answer quality & text cleaning checks
+          assert m.is_low_quality_answer("I don't know. I don't know. I don't know.")
+          assert m.is_low_quality_answer("Blood")
+          assert not m.is_low_quality_answer(
+              "Diabetes mellitus is a chronic metabolic disorder characterized by elevated blood glucose levels resulting from insufficient insulin production or insulin resistance."
+          )
+          cleaned = m.clean_answer_text("Title\n\n- point 1\nGALE ENCYCLOPEDIA OF MEDICINE 2")
+          assert "\n\n" in cleaned and "GALE" not in cleaned
+
+          # Flask route smoke tests
+          client = m.app.test_client()
+          assert client.get("/health").status_code == 200
+          assert client.get("/history").status_code == 200
+          assert client.post("/get", data={"msg": "   "}).status_code == 400
+          greet = client.post("/get", data={"msg": "hello", "session_id": "ci-test"})
+          assert greet.status_code == 200 and "Medic-ChatBot" in greet.get_data(as_text=True)
+          renamed = client.patch("/history/ci-test", json={"title": "CI Session"})
+          assert renamed.status_code == 200 and renamed.get_json()["title"] == "CI Session"
+          assert client.delete("/history/ci-test").status_code == 200
+          print("Backend CI smoke tests passed!")
+          EOF
+
+  docker-build-push:
+    name: Build & Publish Docker Image (GHCR)
+    needs: [frontend-ci, backend-ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract Docker metadata (tags & labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+            type=sha,prefix=sha-
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
