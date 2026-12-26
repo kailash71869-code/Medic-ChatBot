@@ -4,8 +4,8 @@ flask
 waitress
 pypdf
 python-dotenv
-pinecone[grpc]
-langchain-pinecone
+pinecone[grpc]>=6.0.0,<8.0.0
+langchain-pinecone>=0.2.13,<0.3.0
 langchain_community
 langchain_google_genai
 langchain_experimental
