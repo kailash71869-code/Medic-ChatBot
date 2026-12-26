@@ -36,7 +36,7 @@ from src.helper import (
 from src.prompt import seq2seq_prompt_template, system_prompt
 
 FRONTEND_DIST = BASE_DIR / "frontpage" / "dist"
-HISTORY_FILE = BASE_DIR / "chat_history.json"
+HISTORY_FILE = Path(os.environ.get("HISTORY_FILE", str(BASE_DIR / "chat_history.json")))
 INDEX_NAME = os.environ.get("PINECONE_INDEX_NAME", "medical-chatbot")
 
 app = Flask(
@@ -555,6 +555,7 @@ def static_root_files(filename: str):
 
 
 if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
     start_rag_warmup()
-    print("Medic-ChatBot running at http://localhost:8080 (warming up AI models in background)", flush=True)
-    serve(app, host="0.0.0.0", port=8080)
+    print(f"Medic-ChatBot running at http://localhost:{port} (warming up AI models in background)", flush=True)
+    serve(app, host="0.0.0.0", port=port)

@@ -1,0 +1,21 @@
+services:
+  medic-chatbot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: medic-chatbot
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    environment:
+      - HF_HOME=/app/.cache/huggingface
+      - HISTORY_FILE=/app/data/chat_history.json
+    volumes:
+      - hf_cache:/app/.cache/huggingface
+      - chat_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  hf_cache:
+  chat_data:
