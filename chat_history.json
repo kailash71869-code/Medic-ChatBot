@@ -98,8 +98,17 @@
       {
         "role": "assistant",
         "content": "I don't know."
+      },
+      {
+        "role": "user",
+        "content": "cough?"
+      },
+      {
+        "role": "assistant",
+        "content": "**Medical Reference Details**\n- inhaled, the cilia become paralyzed or snap off. When this occurs, the cilia are no longer able to move mucus, and the airways become inflamed, narrowed, and clogged. This leads to difficulty breathing and can progress to the life-threatening disease emphysema. A mild cough, sometimes called smokers’ cough, is usually the first visible sign of chronic...\n- Expectorant cough medicines, unlike cough suppres- sants, do not stop the cough. Instead they are used to thin the mucus in the lungs, making it easier to cough up. This type of cough medicine may be helpful to individuals suf- fering from bronchitis. People who are unsure about what Acute—Disease or condition characterized by the rapid onset of severe...\n\n> **Note:** Always consult a qualified healthcare professional for a proper diagnosis and treatment plan."
       }
-    ]
+    ],
+    "updated_at": 1798308982257
   },
   "chat_1797228869707": {
     "id": "chat_1797228869707",
@@ -128,7 +137,48 @@
       {
         "role": "assistant",
         "content": "Blood"
+      },
+      {
+        "role": "user",
+        "content": "hi"
+      },
+      {
+        "role": "assistant",
+        "content": "Hello! I'm **Medic-ChatBot**, your medical reference assistant. Ask me about symptoms, conditions, treatments, or medications — how can I help you today?"
+      },
+      {
+        "role": "user",
+        "content": "i have a high fever"
+      },
+      {
+        "role": "assistant",
+        "content": "**Medical Reference Details**\n- (38°–40°C). In addition, a general ill feeling, muscle aches, headache, chills, and loss of appetite may be felt. Diagnosis If lymphangitis is suspected, the person should call his or her doctor immediately or go to an emergency room. Acute lymphangitis could be diagnosed by the family doctor, infectious disease specialist, or an emer- gency room doctor...\n- fever in children. This disease is most often caused by types 3 and 7. Symptoms, which appear suddenly and usually disappear in less than a week, include: • inflammation of the lining of the eyelid (conjunctivitis) •fever • sore throat (pharyngitis) • runny nose • inflammation of lymph glands in the neck (cervical adenitis) Adenovirus infections\n\n> **Note:** Always consult a qualified healthcare professional for a proper diagnosis and treatment plan."
+      },
+      {
+        "role": "user",
+        "content": "i have a head ache how to cure"
+      },
+      {
+        "role": "assistant",
+        "content": "**Medical Reference Details**\n- with the thumb or finger, for two minutes on each arm. • For headaches, sinus congestion, and tension, locate the “GB20” points at the base of the skull in the back of the head, just behind the bones in back of the ears. Disperse these points for two minutes with the fingers or thumbs. Also find the “yintang” point, which is in the middle of the forehead...\n- flashing lights, that some people have 10-30 min- utes before a migraine attack. Inflammation—Pain, redness, swelling, and heat that usually develop in response to injury or illness. Treatment You Need. New York, NY: The Guilford Press, 1995. ORGANIZATIONS American Council for Headache Education (ACHE). 19 Man- tua Road, Mt. Royal, NJ 08061. (800) 255-2243...\n\n> **Note:** Always consult a qualified healthcare professional for a proper diagnosis and treatment plan."
+      },
+      {
+        "role": "user",
+        "content": "I have a big headache how I want to cure that"
+      },
+      {
+        "role": "assistant",
+        "content": "**Medical Reference Details**\n- with the thumb or finger, for two minutes on each arm. • For headaches, sinus congestion, and tension, locate the “GB20” points at the base of the skull in the back of the head, just behind the bones in back of the ears. Disperse these points for two minutes with the fingers or thumbs. Also find the “yintang” point, which is in the middle of the forehead...\n- flashing lights, that some people have 10-30 min- utes before a migraine attack. Inflammation—Pain, redness, swelling, and heat that usually develop in response to injury or illness. Treatment You Need. New York, NY: The Guilford Press, 1995. ORGANIZATIONS American Council for Headache Education (ACHE). 19 Man- tua Road, Mt. Royal, NJ 08061. (800) 255-2243...\n\n> **Note:** Always consult a qualified healthcare professional for a proper diagnosis and treatment plan."
+      },
+      {
+        "role": "user",
+        "content": "I have a big headache how I want to cure that"
+      },
+      {
+        "role": "assistant",
+        "content": "**Medical Reference Details**\n- with the thumb or finger, for two minutes on each arm. • For headaches, sinus congestion, and tension, locate the “GB20” points at the base of the skull in the back of the head, just behind the bones in back of the ears. Disperse these points for two minutes with the fingers or thumbs. Also find the “yintang” point, which is in the middle of the forehead...\n- flashing lights, that some people have 10-30 min- utes before a migraine attack. Inflammation—Pain, redness, swelling, and heat that usually develop in response to injury or illness. Treatment You Need. New York, NY: The Guilford Press, 1995. ORGANIZATIONS American Council for Headache Education (ACHE). 19 Man- tua Road, Mt. Royal, NJ 08061. (800) 255-2243...\n\n> **Note:** Always consult a qualified healthcare professional for a proper diagnosis and treatment plan."
       }
-    ]
+    ],
+    "updated_at": 1798308621575
   }
 }
