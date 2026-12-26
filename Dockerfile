@@ -17,6 +17,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     HF_HOME=/app/.cache/huggingface \
     HISTORY_FILE=/app/data/chat_history.json \
+    USERS_FILE=/app/data/users.json \
     PORT=8080
 
 WORKDIR /app

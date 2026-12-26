@@ -58,6 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       HISTORY_FILE: /tmp/ci_chat_history.json
+      USERS_FILE: /tmp/ci_users.json
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -111,6 +112,52 @@ jobs:
           renamed = client.patch("/history/ci-test", json={"title": "CI Session"})
           assert renamed.status_code == 200 and renamed.get_json()["title"] == "CI Session"
           assert client.delete("/history/ci-test").status_code == 200
+
+          # Auth & per-user history isolation smoke tests
+          auth_client = m.app.test_client()
+          assert auth_client.get("/auth/me").get_json()["user"] is None
+          su = auth_client.post(
+              "/auth/signup",
+              json={"name": "CI User", "email": "ci@example.com", "password": "secretpassword"},
+          )
+          assert su.status_code == 201 and su.get_json()["user"]["email"] == "ci@example.com"
+          dup = auth_client.post(
+              "/auth/signup",
+              json={"name": "CI User", "email": "ci@example.com", "password": "secretpassword"},
+          )
+          assert dup.status_code == 409
+          assert auth_client.get("/auth/me").get_json()["user"]["name"] == "CI User"
+          ug = auth_client.post("/get", data={"msg": "hello", "session_id": "ci-user-chat"})
+          assert ug.status_code == 200
+          assert len(auth_client.get("/history").get_json()) == 1
+          assert auth_client.post("/auth/logout").status_code == 200
+          assert auth_client.get("/auth/me").get_json()["user"] is None
+          # Guest cannot see logged-in user's chat
+          assert all(s["id"] != "ci-user-chat" for s in auth_client.get("/history").get_json())
+          bad = auth_client.post(
+              "/auth/login",
+              json={"email": "ci@example.com", "password": "wrongpass"},
+          )
+          assert bad.status_code == 401
+          ok = auth_client.post(
+              "/auth/login",
+              json={"email": "ci@example.com", "password": "secretpassword"},
+          )
+          assert ok.status_code == 200
+          assert auth_client.delete("/history/ci-user-chat").status_code == 200
+
+          # Phone number signup & login smoke test
+          ph = auth_client.post(
+              "/auth/signup",
+              json={"name": "Phone User", "identifier": "+1 (555) 123-4567", "password": "secretpassword"},
+          )
+          assert ph.status_code == 201 and ph.get_json()["user"]["phone"] == "+15551234567"
+          assert auth_client.post("/auth/logout").status_code == 200
+          ph_login = auth_client.post(
+              "/auth/login",
+              json={"identifier": "+15551234567", "password": "secretpassword"},
+          )
+          assert ph_login.status_code == 200
           print("Backend CI smoke tests passed!")
           EOF
 

@@ -11,6 +11,7 @@ services:
     environment:
       - HF_HOME=/app/.cache/huggingface
       - HISTORY_FILE=/app/data/chat_history.json
+      - USERS_FILE=/app/data/users.json
     volumes:
       - hf_cache:/app/.cache/huggingface
       - chat_data:/app/data

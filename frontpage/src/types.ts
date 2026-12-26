@@ -19,6 +19,14 @@ export interface ModelInfo {
   label: string;
 }
 
+export interface AuthUser {
+  id: string;
+  name: string;
+  email?: string;
+  phone?: string;
+  identifier: string;
+}
+
 export interface HealthResponse {
   status: string;
   rag_ready?: boolean;

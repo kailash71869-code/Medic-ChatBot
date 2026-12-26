@@ -2,10 +2,13 @@ import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 import threading
 import time
+import uuid
 import warnings
+from datetime import timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -20,7 +23,8 @@ warnings.filterwarnings("ignore")
 logging.getLogger("urllib3").setLevel(logging.ERROR)
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
-from flask import Flask, jsonify, render_template, request, send_from_directory
+from flask import Flask, jsonify, render_template, request, send_from_directory, session as flask_session
+from werkzeug.security import check_password_hash, generate_password_hash
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
@@ -37,7 +41,27 @@ from src.prompt import seq2seq_prompt_template, system_prompt
 
 FRONTEND_DIST = BASE_DIR / "frontpage" / "dist"
 HISTORY_FILE = Path(os.environ.get("HISTORY_FILE", str(BASE_DIR / "chat_history.json")))
+USERS_FILE = Path(os.environ.get("USERS_FILE", str(BASE_DIR / "users.json")))
 INDEX_NAME = os.environ.get("PINECONE_INDEX_NAME", "medical-chatbot")
+
+
+def _load_or_create_secret_key() -> str:
+    env_key = os.environ.get("SECRET_KEY", "").strip()
+    if env_key:
+        return env_key
+    secret_file = USERS_FILE.parent / ".session_secret"
+    try:
+        if secret_file.exists():
+            saved = secret_file.read_text(encoding="utf-8").strip()
+            if saved:
+                return saved
+        secret_file.parent.mkdir(parents=True, exist_ok=True)
+        generated = secrets.token_hex(32)
+        secret_file.write_text(generated, encoding="utf-8")
+        return generated
+    except OSError:
+        return secrets.token_hex(32)
+
 
 app = Flask(
     __name__,
@@ -46,12 +70,37 @@ app = Flask(
     static_url_path="/assets",
 )
 app.config["TEMPLATES_AUTO_RELOAD"] = True
+app.config["SECRET_KEY"] = _load_or_create_secret_key()
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
 logger = logging.getLogger("medic_chatbot")
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
 
 history_lock = threading.Lock()
+users_lock = threading.Lock()
 rag_lock = threading.Lock()
+
+EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PHONE_STRIP_REGEX = re.compile(r"[\s\-().]+")
+PHONE_VALID_REGEX = re.compile(r"^\+?\d{7,15}$")
+
+
+def normalize_identifier(raw: str) -> tuple[str | None, str | None, str | None]:
+    """Return (canonical_key, kind, display_value) for an email or phone number."""
+    value = str(raw or "").strip()
+    if not value:
+        return None, None, None
+    if "@" in value:
+        lowered = value.lower()
+        if EMAIL_REGEX.match(lowered):
+            return f"email:{lowered}", "email", lowered
+        return None, None, None
+    cleaned = PHONE_STRIP_REGEX.sub("", value)
+    if PHONE_VALID_REGEX.match(cleaned):
+        return f"phone:{cleaned}", "phone", cleaned
+    return None, None, None
 _rag_state: dict = {
     "initialized": False,
     "initializing": False,
@@ -361,6 +410,19 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
     return answer
 
 
+def _atomic_write_json(target: Path, data: dict) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            json.dump(data, tmp_file, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, target)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
 def load_all_history() -> dict:
     if not HISTORY_FILE.exists():
         return {}
@@ -374,16 +436,53 @@ def load_all_history() -> dict:
 
 def save_all_history(data: dict) -> None:
     """Atomically write chat history JSON so concurrent threads cannot corrupt it."""
-    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(HISTORY_FILE.parent), suffix=".tmp")
+    _atomic_write_json(HISTORY_FILE, data)
+
+
+def load_users() -> dict:
+    if not USERS_FILE.exists():
+        return {}
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
-            json.dump(data, tmp_file, indent=2, ensure_ascii=False)
-        os.replace(tmp_path, HISTORY_FILE)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+        data = json.loads(USERS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        logger.warning("Failed to read users file; starting fresh.")
+        return {}
+
+
+def save_users(data: dict) -> None:
+    _atomic_write_json(USERS_FILE, data)
+
+
+def public_user(record: dict) -> dict:
+    email = record.get("email") or ""
+    phone = record.get("phone") or ""
+    return {
+        "id": record["id"],
+        "name": record["name"],
+        "email": email,
+        "phone": phone,
+        "identifier": email or phone or record.get("identifier", ""),
+    }
+
+
+def get_current_user() -> dict | None:
+    uid = flask_session.get("user_id")
+    if not uid:
+        return None
+    with users_lock:
+        users = load_users()
+    for record in users.values():
+        if record.get("id") == uid:
+            return public_user(record)
+    return None
+
+
+def session_belongs_to_user(chat_session: dict, user_id: str | None) -> bool:
+    owner = chat_session.get("owner_id")
+    if user_id:
+        return owner == user_id
+    return owner is None
 
 
 def to_langchain_messages(turns: list) -> list:
@@ -432,19 +531,108 @@ def health():
     )
 
 
+@app.route("/auth/me", methods=["GET"])
+def auth_me():
+    return jsonify({"user": get_current_user()})
+
+
+@app.route("/auth/signup", methods=["POST"])
+def auth_signup():
+    payload = request.get_json(silent=True) or {}
+    name = str(payload.get("name", "")).strip()
+    raw_identifier = (
+        payload.get("identifier")
+        or payload.get("email")
+        or payload.get("phone")
+        or ""
+    )
+    password = str(payload.get("password", ""))
+
+    key, kind, display_val = normalize_identifier(str(raw_identifier))
+    if not name or len(name) < 2:
+        return jsonify({"error": "Please enter your name (at least 2 characters)."}), 400
+    if not key or not kind or not display_val:
+        return jsonify({"error": "Please enter a valid email address or phone number."}), 400
+    if len(password) < 6:
+        return jsonify({"error": "Password must be at least 6 characters."}), 400
+
+    with users_lock:
+        users = load_users()
+        # Check both new canonical key and legacy raw email key
+        if key in users or (kind == "email" and display_val in users):
+            label = "email address" if kind == "email" else "phone number"
+            return jsonify({"error": f"An account with this {label} already exists."}), 409
+        record = {
+            "id": f"usr_{uuid.uuid4().hex[:12]}",
+            "name": name[:60],
+            "email": display_val if kind == "email" else "",
+            "phone": display_val if kind == "phone" else "",
+            "identifier": display_val,
+            "password_hash": generate_password_hash(password),
+            "created_at": int(time.time() * 1000),
+        }
+        users[key] = record
+        save_users(users)
+
+    flask_session.permanent = True
+    flask_session["user_id"] = record["id"]
+    return jsonify({"user": public_user(record)}), 201
+
+
+@app.route("/auth/login", methods=["POST"])
+def auth_login():
+    payload = request.get_json(silent=True) or {}
+    raw_identifier = (
+        payload.get("identifier")
+        or payload.get("email")
+        or payload.get("phone")
+        or ""
+    )
+    password = str(payload.get("password", ""))
+
+    if not str(raw_identifier).strip() or not password:
+        return jsonify({"error": "Please enter your email or phone number and password."}), 400
+
+    key, kind, display_val = normalize_identifier(str(raw_identifier))
+    if not key or not display_val:
+        return jsonify({"error": "Please enter a valid email address or phone number."}), 400
+
+    with users_lock:
+        users = load_users()
+        record = users.get(key) or (users.get(display_val) if kind == "email" else None)
+
+    if not record or not check_password_hash(record.get("password_hash", ""), password):
+        return jsonify({"error": "Invalid credentials. Check your email/phone and password."}), 401
+
+    flask_session.permanent = True
+    flask_session["user_id"] = record["id"]
+    return jsonify({"user": public_user(record)})
+
+
+@app.route("/auth/logout", methods=["POST"])
+def auth_logout():
+    flask_session.pop("user_id", None)
+    return jsonify({"ok": True})
+
+
 @app.route("/history", methods=["GET"])
 def get_history():
+    user = get_current_user()
+    user_id = user["id"] if user else None
     with history_lock:
         data = load_all_history()
     session_id = request.args.get("session_id")
     if session_id:
+        found = data.get(session_id)
+        if found and session_belongs_to_user(found, user_id):
+            return jsonify(found)
         return jsonify(
-            data.get(
-                session_id,
-                {"id": session_id, "title": "New chat", "messages": [], "updated_at": 0},
-            )
+            {"id": session_id, "title": "New chat", "messages": [], "updated_at": 0}
         )
-    return jsonify(sort_sessions(data))
+    scoped = {
+        sid: s for sid, s in data.items() if session_belongs_to_user(s, user_id)
+    }
+    return jsonify(sort_sessions(scoped))
 
 
 @app.route("/history/<session_id>", methods=["PATCH"])
@@ -453,21 +641,27 @@ def rename_history(session_id: str):
     new_title = str(payload.get("title", "")).strip()
     if not new_title:
         return jsonify({"error": "Title cannot be empty."}), 400
+    user = get_current_user()
+    user_id = user["id"] if user else None
     with history_lock:
         data = load_all_history()
-        if session_id not in data:
+        existing = data.get(session_id)
+        if not existing or not session_belongs_to_user(existing, user_id):
             return jsonify({"error": "Session not found."}), 404
-        data[session_id]["title"] = new_title[:80]
-        data[session_id]["updated_at"] = int(time.time() * 1000)
+        existing["title"] = new_title[:80]
+        existing["updated_at"] = int(time.time() * 1000)
         save_all_history(data)
-        return jsonify(data[session_id])
+        return jsonify(existing)
 
 
 @app.route("/history/<session_id>", methods=["DELETE"])
 def delete_history(session_id: str):
+    user = get_current_user()
+    user_id = user["id"] if user else None
     with history_lock:
         data = load_all_history()
-        if session_id in data:
+        existing = data.get(session_id)
+        if existing and session_belongs_to_user(existing, user_id):
             del data[session_id]
             save_all_history(data)
     return jsonify({"deleted": session_id})
@@ -475,8 +669,14 @@ def delete_history(session_id: str):
 
 @app.route("/history", methods=["DELETE"])
 def clear_all_history():
+    user = get_current_user()
+    user_id = user["id"] if user else None
     with history_lock:
-        save_all_history({})
+        data = load_all_history()
+        remaining = {
+            sid: s for sid, s in data.items() if not session_belongs_to_user(s, user_id)
+        }
+        save_all_history(remaining)
     return jsonify({"cleared": True})
 
 
@@ -498,18 +698,22 @@ def chat():
         return "Please enter a question.", 400
 
     session_id = str(session_id or "default").strip()[:100]
+    user = get_current_user()
+    user_id = user["id"] if user else None
 
     with history_lock:
         all_history = load_all_history()
-        existing = all_history.get(
-            session_id,
-            {
+        existing = all_history.get(session_id)
+        if existing and not session_belongs_to_user(existing, user_id):
+            return "You do not have access to this chat session.", 403
+        if not existing:
+            existing = {
                 "id": session_id,
+                "owner_id": user_id,
                 "title": make_title(msg),
                 "messages": [],
                 "updated_at": int(time.time() * 1000),
-            },
-        )
+            }
         prior_turns = list(existing.get("messages", []))
         if regenerate and len(prior_turns) >= 2 and prior_turns[-1].get("role") == "assistant":
             prior_turns = prior_turns[:-2]
@@ -524,23 +728,25 @@ def chat():
     now_ms = int(time.time() * 1000)
     with history_lock:
         all_history = load_all_history()
-        session = all_history.get(
-            session_id,
-            {
+        chat_session = all_history.get(session_id)
+        if chat_session and not session_belongs_to_user(chat_session, user_id):
+            return "You do not have access to this chat session.", 403
+        if not chat_session:
+            chat_session = {
                 "id": session_id,
+                "owner_id": user_id,
                 "title": make_title(msg),
                 "messages": [],
                 "updated_at": now_ms,
-            },
-        )
-        if regenerate and len(session["messages"]) >= 2 and session["messages"][-1].get("role") == "assistant":
-            session["messages"] = session["messages"][:-2]
-        if not session.get("messages"):
-            session["title"] = make_title(msg)
-        session["messages"].append({"role": "user", "content": msg})
-        session["messages"].append({"role": "assistant", "content": answer})
-        session["updated_at"] = now_ms
-        all_history[session_id] = session
+            }
+        if regenerate and len(chat_session["messages"]) >= 2 and chat_session["messages"][-1].get("role") == "assistant":
+            chat_session["messages"] = chat_session["messages"][:-2]
+        if not chat_session.get("messages"):
+            chat_session["title"] = make_title(msg)
+        chat_session["messages"].append({"role": "user", "content": msg})
+        chat_session["messages"].append({"role": "assistant", "content": answer})
+        chat_session["updated_at"] = now_ms
+        all_history[session_id] = chat_session
         save_all_history(all_history)
 
     return answer

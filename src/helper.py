@@ -129,9 +129,9 @@ def get_active_model_info() -> dict[str, str]:
             "label": "Gemini 2.5 Flash",
         }
     return {
-        "provider": "HuggingFace Local",
+        "provider": "Local",
         "model": "google/flan-t5-base",
-        "label": "Flan-T5 Base (Local)",
+        "label": "Flan-T5",
     }
 
 

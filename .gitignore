@@ -149,7 +149,13 @@ activemq-data/
 # SageMath parsed files
 *.sage.py
 
+# Local auth & runtime data
+users.json
+.session_secret
+chat_history.json
+
 # Environments
+
 .env
 .envrc
 .venv

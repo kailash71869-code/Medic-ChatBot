@@ -16,6 +16,8 @@ import {
   ComposeIcon,
   CopyIcon,
   EditIcon,
+  LogInIcon,
+  LogOutIcon,
   MicIcon,
   MoonIcon,
   MoreIcon,
@@ -30,11 +32,17 @@ import {
   SunIcon,
   TrashIcon,
 } from "./components/Icons";
+import { AuthModal } from "./components/AuthModal";
 import { MarkdownMessage } from "./components/MarkdownMessage";
-import { ChatSession, HealthResponse, ModelInfo, SpeechRecognitionLike } from "./types";
+import { AuthUser, ChatSession, HealthResponse, ModelInfo, SpeechRecognitionLike } from "./types";
 
-const STORAGE_KEY = "medic_chatbot_sessions_v1";
+const STORAGE_KEY_PREFIX = "medic_chatbot_sessions_v2_";
+const LEGACY_STORAGE_KEY = "medic_chatbot_sessions_v1";
 const THEME_KEY = "medic_chatbot_theme_v1";
+
+function getStorageKey(userId?: string | null): string {
+  return `${STORAGE_KEY_PREFIX}${userId || "guest"}`;
+}
 
 const QUICK_PROMPTS = [
   {
@@ -83,9 +91,12 @@ function makeTitle(text: string): string {
   return clean.length > 42 ? `${clean.slice(0, 42)}...` : clean;
 }
 
-function loadInitialState(): { sessions: ChatSession[]; activeSessionId: string } {
+function loadSessionsFor(userId?: string | null): { sessions: ChatSession[]; activeSessionId: string } {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const key = getStorageKey(userId);
+    const raw =
+      localStorage.getItem(key) ||
+      (!userId ? localStorage.getItem(LEGACY_STORAGE_KEY) : null);
     const parsed = raw ? (JSON.parse(raw) as ChatSession[]) : [];
     if (Array.isArray(parsed) && parsed.length > 0) {
       return { sessions: parsed, activeSessionId: parsed[0].id };
@@ -95,6 +106,13 @@ function loadInitialState(): { sessions: ChatSession[]; activeSessionId: string 
   }
   const fresh = createEmptySession();
   return { sessions: [fresh], activeSessionId: fresh.id };
+}
+
+function getInitials(name?: string): string {
+  if (!name) return "G";
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return name.slice(0, 2).toUpperCase();
 }
 
 function loadInitialTheme(): "dark" | "light" {
@@ -121,7 +139,11 @@ function getDateGroup(timestamp?: number): string {
 const GROUP_ORDER = ["Today", "Yesterday", "Previous 7 days", "Older", "Previous"];
 
 export default function App() {
-  const initial = useMemo(loadInitialState, []);
+  const initial = useMemo(() => loadSessionsFor(null), []);
+  const [isBooting, setIsBooting] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authModalMode, setAuthModalMode] = useState<"login" | "signup" | null>(null);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [sessions, setSessions] = useState<ChatSession[]>(initial.sessions);
   const [activeSessionId, setActiveSessionId] = useState<string>(initial.activeSessionId);
   const [theme, setTheme] = useState<"dark" | "light">(loadInitialTheme);
@@ -161,6 +183,7 @@ export default function App() {
   const stickToBottomRef = useRef(true);
   const modelPopoverRef = useRef<HTMLDivElement | null>(null);
   const templateMenuRef = useRef<HTMLDivElement | null>(null);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const voiceTranscriptRef = useRef("");
   const voiceCancelledRef = useRef(false);
@@ -185,50 +208,84 @@ export default function App() {
     }
   }, [theme]);
 
-  // Persist sessions to localStorage
+  // Persist sessions to localStorage (scoped per account or guest)
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(sessions));
+      localStorage.setItem(getStorageKey(user?.id), JSON.stringify(sessions));
     } catch {
       // Ignore storage quota errors
     }
-  }, [sessions]);
+  }, [sessions, user?.id]);
 
-  // Fetch backend health + sync history on mount
+  // Fetch backend health + current user + sync history on mount with ChatGPT-style splash load
   useEffect(() => {
     let cancelled = false;
+    const minSplash = new Promise((resolve) => window.setTimeout(resolve, 420));
 
     async function loadInitialData() {
-      try {
-        const healthRes = await fetch("/health");
-        if (!cancelled && healthRes.ok) {
-          const data = (await healthRes.json()) as HealthResponse;
-          setBackendOnline(true);
-          if (data.model) setModelInfo(data.model);
-        } else if (!cancelled) {
-          setBackendOnline(false);
+      const healthTask = (async () => {
+        try {
+          const healthRes = await fetch("/health");
+          if (!cancelled && healthRes.ok) {
+            const data = (await healthRes.json()) as HealthResponse;
+            setBackendOnline(true);
+            if (data.model) setModelInfo(data.model);
+          } else if (!cancelled) {
+            setBackendOnline(false);
+          }
+        } catch {
+          if (!cancelled) setBackendOnline(false);
         }
-      } catch {
-        if (!cancelled) setBackendOnline(false);
-      }
+      })();
 
-      try {
-        const res = await fetch("/history");
-        if (cancelled || !res.ok) return;
-        const serverSessions = (await res.json()) as ChatSession[];
-        if (cancelled || !Array.isArray(serverSessions) || serverSessions.length === 0) return;
+      const authAndHistoryTask = (async () => {
+        let currentUser: AuthUser | null = null;
+        try {
+          const authRes = await fetch("/auth/me");
+          if (!cancelled && authRes.ok) {
+            const authData = (await authRes.json()) as { user: AuthUser | null };
+            currentUser = authData.user ?? null;
+            setUser(currentUser);
+          }
+        } catch {
+          // Ignore offline auth check
+        }
 
-        setSessions((prev) => {
-          const serverIds = new Set(serverSessions.map((s) => s.id));
-          // Keep current empty draft sessions and any unsynced local chats at the top
-          const localOnly = prev.filter(
-            (s) => !serverIds.has(s.id) && (s.messages.length > 0 || s.id === activeSessionId)
-          );
-          const merged = [...localOnly, ...serverSessions];
-          return merged.length > 0 ? merged : prev;
-        });
-      } catch {
-        // Offline or backend starting up
+        try {
+          const res = await fetch("/history");
+          if (cancelled || !res.ok) return;
+          const serverSessions = (await res.json()) as ChatSession[];
+          if (cancelled || !Array.isArray(serverSessions)) return;
+
+          if (currentUser) {
+            if (serverSessions.length > 0) {
+              setSessions(serverSessions);
+              setActiveSessionId(serverSessions[0].id);
+            } else {
+              const loaded = loadSessionsFor(currentUser.id);
+              setSessions(loaded.sessions);
+              setActiveSessionId(loaded.activeSessionId);
+            }
+            return;
+          }
+
+          if (serverSessions.length === 0) return;
+          setSessions((prev) => {
+            const serverIds = new Set(serverSessions.map((s) => s.id));
+            const localOnly = prev.filter(
+              (s) => !serverIds.has(s.id) && (s.messages.length > 0 || s.id === activeSessionId)
+            );
+            const merged = [...localOnly, ...serverSessions];
+            return merged.length > 0 ? merged : prev;
+          });
+        } catch {
+          // Offline or backend starting up
+        }
+      })();
+
+      await Promise.all([healthTask, authAndHistoryTask, minSplash]);
+      if (!cancelled) {
+        setIsBooting(false);
       }
     }
 
@@ -280,6 +337,9 @@ export default function App() {
       if (templateMenuRef.current && !templateMenuRef.current.contains(target)) {
         setTemplateMenuOpen(false);
       }
+      if (profileMenuRef.current && !profileMenuRef.current.contains(target)) {
+        setProfileMenuOpen(false);
+      }
       if (!(target as HTMLElement).closest?.(".history-row-menu-wrap")) {
         setMenuOpenId(null);
       }
@@ -288,6 +348,8 @@ export default function App() {
       if (e.key === "Escape") {
         setModelPopoverOpen(false);
         setTemplateMenuOpen(false);
+        setProfileMenuOpen(false);
+        setAuthModalMode(null);
         setMenuOpenId(null);
         setRenamingId(null);
         setEditingMsgIdx(null);
@@ -427,6 +489,55 @@ export default function App() {
   function stopSpeaking() {
     window.speechSynthesis?.cancel();
     setSpeakingKey(null);
+  }
+
+  async function refreshHistoryFor(nextUser: AuthUser | null) {
+    try {
+      const res = await fetch("/history");
+      if (res.ok) {
+        const serverSessions = (await res.json()) as ChatSession[];
+        if (Array.isArray(serverSessions) && serverSessions.length > 0) {
+          setSessions(serverSessions);
+          setActiveSessionId(serverSessions[0].id);
+          return;
+        }
+      }
+    } catch {
+      // Fall back to local cache
+    }
+    const fresh = createEmptySession();
+    const cached = loadSessionsFor(nextUser?.id);
+    if (cached.sessions.length > 0 && cached.sessions.some((s) => s.messages.length > 0)) {
+      setSessions(cached.sessions);
+      setActiveSessionId(cached.activeSessionId);
+    } else {
+      setSessions([fresh]);
+      setActiveSessionId(fresh.id);
+    }
+  }
+
+  async function handleAuthSuccess(loggedInUser: AuthUser) {
+    setAuthModalMode(null);
+    setProfileMenuOpen(false);
+    setUser(loggedInUser);
+    stopSpeaking();
+    stopVoiceInput(true);
+    await refreshHistoryFor(loggedInUser);
+  }
+
+  async function handleLogout() {
+    setProfileMenuOpen(false);
+    stopSpeaking();
+    stopVoiceInput(true);
+    abortControllerRef.current?.abort();
+    setIsGenerating(false);
+    try {
+      await fetch("/auth/logout", { method: "POST" });
+    } catch {
+      // Ignore network error on logout
+    }
+    setUser(null);
+    await refreshHistoryFor(null);
   }
 
   function handleScroll() {
@@ -908,8 +1019,18 @@ export default function App() {
     );
   }
 
+  if (isBooting) {
+    return (
+      <div className="boot-screen" role="status" aria-label="Loading Medic-ChatBot">
+        <div className="boot-logo">
+          <BrandMark size={46} />
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="app-shell">
+    <div className="app-shell app-shell-enter">
       {sidebarOpen && (
         <div
           className="sidebar-backdrop"
@@ -1064,15 +1185,84 @@ export default function App() {
           )}
         </nav>
 
-        <div className="sidebar-footer">
-          <div className="profile-row">
-            <div className="profile-avatar">
-              <BrandMark size={16} />
+        <div className="sidebar-footer" ref={profileMenuRef}>
+          {profileMenuOpen && (
+            <div className="popover-menu profile-popover">
+              {user && (
+                <>
+                  <div className="profile-popover-header">
+                    <div className="profile-popover-email">
+                      {user.email || user.phone || user.identifier}
+                    </div>
+                  </div>
+                  <div className="popover-divider" />
+                </>
+              )}
+              <button
+                type="button"
+                className="popover-item"
+                onClick={() => {
+                  setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+                  setProfileMenuOpen(false);
+                }}
+              >
+                {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+                <span>Switch to {theme === "dark" ? "light" : "dark"} mode</span>
+              </button>
+              <button
+                type="button"
+                className="popover-item danger"
+                onClick={() => {
+                  setProfileMenuOpen(false);
+                  handleClearAllChats();
+                }}
+              >
+                <TrashIcon size={15} />
+                <span>Clear chats</span>
+              </button>
+              <div className="popover-divider" />
+              {user ? (
+                <button
+                  type="button"
+                  className="popover-item"
+                  onClick={handleLogout}
+                >
+                  <LogOutIcon size={15} />
+                  <span>Log out</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="popover-item"
+                  onClick={() => {
+                    setProfileMenuOpen(false);
+                    setAuthModalMode("login");
+                  }}
+                >
+                  <LogInIcon size={15} />
+                  <span>Log in / Sign up</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="profile-row profile-btn"
+            onClick={() => setProfileMenuOpen((prev) => !prev)}
+            aria-expanded={profileMenuOpen}
+          >
+            <div className={`profile-avatar ${user ? "user-initials" : ""}`}>
+              {user ? getInitials(user.name) : <BrandMark size={16} />}
             </div>
             <div className="profile-meta">
-              <span className="profile-name">Medic-ChatBot</span>
+              <span className="profile-name">{user ? user.name : "Guest"}</span>
               <span className="profile-sub">
-                {backendOnline === false ? "Offline" : modelInfo.label}
+                {user
+                  ? modelInfo.label
+                  : backendOnline === false
+                    ? "Offline"
+                    : "Sign in to sync chats"}
               </span>
             </div>
             <span
@@ -1081,7 +1271,7 @@ export default function App() {
               }`}
               title={backendOnline === false ? "Backend unreachable" : "Connected"}
             />
-          </div>
+          </button>
         </div>
       </aside>
 
@@ -1162,6 +1352,24 @@ export default function App() {
           </div>
 
           <div className="topbar-right">
+            {!user && (
+              <div className="auth-header-btns">
+                <button
+                  type="button"
+                  className="header-login-btn"
+                  onClick={() => setAuthModalMode("login")}
+                >
+                  Log in
+                </button>
+                <button
+                  type="button"
+                  className="header-signup-btn"
+                  onClick={() => setAuthModalMode("signup")}
+                >
+                  Sign up
+                </button>
+              </div>
+            )}
             <button
               type="button"
               className="icon-btn"
@@ -1369,6 +1577,14 @@ export default function App() {
           </>
         )}
       </main>
+
+      {authModalMode && (
+        <AuthModal
+          initialMode={authModalMode}
+          onSuccess={handleAuthSuccess}
+          onClose={() => setAuthModalMode(null)}
+        />
+      )}
     </div>
   );
 }
