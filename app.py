@@ -366,10 +366,45 @@ def format_chatgpt_fallback(msg: str, docs: list, web_result: tuple[str, str] | 
     return "\n\n".join(sections)
 
 
+_answer_cache: dict[str, str] = {}
+_ANSWER_CACHE_MAX = 128
+
+
+def _get_cached_answer(msg: str) -> str | None:
+    key = " ".join(msg.lower().split())
+    return _answer_cache.get(key)
+
+
+def _set_cached_answer(msg: str, answer: str) -> None:
+    key = " ".join(msg.lower().split())
+    if len(_answer_cache) >= _ANSWER_CACHE_MAX:
+        # Evict oldest entry (dict preserves insertion order)
+        oldest = next(iter(_answer_cache))
+        _answer_cache.pop(oldest, None)
+    _answer_cache[key] = answer
+
+
 def run_rag_with_history(msg: str, chat_history: list) -> str:
     conversational = get_conversational_reply(msg)
     if conversational:
         return conversational
+
+    # Fast path: serve structured ChatGPT-style care guides instantly (<50ms) when in local mode
+    guide = find_care_guide(msg)
+    model_is_gemini = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+    if guide and not model_is_gemini:
+        cached = _get_cached_answer(msg)
+        if cached:
+            return cached
+        answer = format_care_guide(guide)
+        _set_cached_answer(msg, answer)
+        return answer
+
+    # Fast cache hit for repeated standalone questions (no follow-up history dependency)
+    if not chat_history:
+        cached = _get_cached_answer(msg)
+        if cached:
+            return cached
 
     init_rag()
     docsearch = _rag_state["docsearch"]
@@ -391,18 +426,11 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
     )
     search_query = f"{last_user_msg} {msg}".strip() if is_short_followup else msg
 
-    # Retrieve more candidates so bibliography/address/directory chunks can be filtered out
-    docs_with_scores = docsearch.similarity_search_with_score(search_query, k=8)
+    docs_with_scores = docsearch.similarity_search_with_score(search_query, k=5)
     raw_docs = [doc for doc, _ in docs_with_scores]
     top_score = float(docs_with_scores[0][1]) if docs_with_scores else 0.0
 
-    direct_score = top_score
-    if is_short_followup and search_query != msg:
-        direct_check = docsearch.similarity_search_with_score(msg, k=1)
-        if direct_check:
-            direct_score = float(direct_check[0][1])
-
-    if not is_medical_query(msg, direct_score, has_medical_history):
+    if not is_medical_query(msg, top_score, has_medical_history):
         return NON_MEDICAL_MSG
 
     # Keep only clean prose chunks (strictly drop addresses, phone numbers, book lists)
@@ -414,21 +442,11 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
             doc.page_content = filter_clean_sentences(cleaned, max_sentences=5) or cleaned
             clean_docs.append(doc)
             cleaned_texts.append(doc.page_content)
-        if len(clean_docs) >= 3:
+        if len(clean_docs) >= 2:
             break
 
-    # Fetch authoritative web medical summary (MedlinePlus NIH -> Wikipedia)
+    # Fetch authoritative web medical summary (cached, 2s timeout)
     web_result = search_medical_web(msg)
-    guide = find_care_guide(msg)
-
-    # For everyday conditions in local Flan-T5 mode, give an instant, ChatGPT-quality structured guide
-    # enriched with clean web context (never raw PDF address dumps).
-    if is_local and guide:
-        return format_care_guide(
-            guide,
-            extra_summary=web_result[0] if web_result else "",
-            source_label=web_result[1] if web_result else "",
-        )
 
     context_parts = cleaned_texts[:2]
     if web_result:
@@ -453,18 +471,21 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
         answer = clean_answer_text(str(raw_answer))
 
     if is_low_quality_answer(answer):
-        return format_chatgpt_fallback(msg, clean_docs, web_result, partial_answer="")
-
-    if len(answer.split()) < 22:
-        return format_chatgpt_fallback(msg, clean_docs, web_result, partial_answer=answer)
-
-    if web_result and web_result[1] and is_local:
-        return (
+        final = format_chatgpt_fallback(msg, clean_docs, web_result, partial_answer="")
+    elif len(answer.split()) < 22:
+        final = format_chatgpt_fallback(msg, clean_docs, web_result, partial_answer=answer)
+    elif web_result and web_result[1] and is_local:
+        final = (
             f"{answer}\n\n"
             f"*Source: {web_result[1]}*\n\n"
             "> **Note:** Always consult a qualified doctor or pharmacist for a proper diagnosis and treatment plan."
         )
-    return answer
+    else:
+        final = answer
+
+    if not chat_history:
+        _set_cached_answer(msg, final)
+    return final
 
 
 def _atomic_write_json(target: Path, data: dict) -> None:

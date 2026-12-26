@@ -73,8 +73,8 @@ class LocalSeq2SeqLLM(LLM):
             "max_new_tokens": int(kwargs.get("max_new_tokens", self.max_new_tokens)),
             "no_repeat_ngram_size": self.no_repeat_ngram_size,
             "repetition_penalty": self.repetition_penalty,
-            "num_beams": 2 if self.temperature <= 0 else 1,
-            "early_stopping": True,
+            # Greedy decoding is ~2-3x faster on CPU while keeping clean non-repetitive text.
+            "num_beams": 1,
         }
         if self.temperature > 0:
             gen_kwargs["do_sample"] = True
@@ -158,4 +158,4 @@ def load_llm(temperature: float = 0.3, max_new_tokens: int = 500):
             temperature=temperature,
             max_output_tokens=max_new_tokens,
         )
-    return load_hugging_face_llm(temperature=0.0, max_new_tokens=220)
+    return load_hugging_face_llm(temperature=0.0, max_new_tokens=160)

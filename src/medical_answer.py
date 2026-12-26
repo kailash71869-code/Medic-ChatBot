@@ -1,5 +1,6 @@
 """Clean medical text filtering, free public web lookup, and ChatGPT-style formatting."""
 
+from functools import lru_cache
 import html
 import json
 import logging
@@ -11,7 +12,7 @@ import xml.etree.ElementTree as ET
 logger = logging.getLogger("medic_chatbot.medical")
 
 USER_AGENT = "Medic-ChatBot/1.0 (https://github.com/kailash71869-code/Medic-ChatBot)"
-WEB_TIMEOUT_SECONDS = 3.5
+WEB_TIMEOUT_SECONDS = 2.0
 
 # Section headers in Gale Encyclopedia that lead to bibliography/address pages
 JUNK_SECTION_REGEX = re.compile(
@@ -450,12 +451,17 @@ def _search_wikipedia(topic: str) -> tuple[str, str] | None:
     return cleaned, source
 
 
-def search_medical_web(msg: str) -> tuple[str, str] | None:
-    """Search free, authoritative public medical sources (MedlinePlus -> Wikipedia)."""
-    topic = _extract_topic_query(msg)
-    if not topic:
-        return None
+@lru_cache(maxsize=128)
+def _cached_web_lookup(topic: str) -> tuple[str, str] | None:
     medline = _search_medlineplus(topic)
     if medline:
         return medline
     return _search_wikipedia(topic)
+
+
+def search_medical_web(msg: str) -> tuple[str, str] | None:
+    """Search free, authoritative public medical sources (MedlinePlus -> Wikipedia) with caching."""
+    topic = _extract_topic_query(msg).lower().strip()
+    if not topic:
+        return None
+    return _cached_web_lookup(topic)
