@@ -35,6 +35,7 @@ from src.helper import (
     LocalSeq2SeqLLM,
     download_hugging_face_embeddings,
     get_active_model_info,
+    get_gemini_api_key,
     load_llm,
 )
 from src.medical_answer import (
@@ -99,6 +100,7 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(m
 history_lock = threading.Lock()
 users_lock = threading.Lock()
 rag_lock = threading.Lock()
+cache_lock = threading.Lock()
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PHONE_STRIP_REGEX = re.compile(r"[\s\-().]+")
@@ -119,6 +121,8 @@ def normalize_identifier(raw: str) -> tuple[str | None, str | None, str | None]:
     if PHONE_VALID_REGEX.match(cleaned):
         return f"phone:{cleaned}", "phone", cleaned
     return None, None, None
+
+
 _rag_state: dict = {
     "initialized": False,
     "initializing": False,
@@ -176,13 +180,6 @@ BYE_PATTERN = re.compile(
 )
 IDENTITY_PATTERN = re.compile(
     r"\b(who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|help\s+me)\b",
-    re.IGNORECASE,
-)
-FOLLOWUP_PATTERN = re.compile(
-    r"^\s*(how\s+to\s+(cure|treat|prevent|manage)|what\s+about|and\s+|tell\s+me\s+more|"
-    r"explain(\s+more|\s+that|\s+it)?|say\s+(it|that)\s+again|repeat|why(\s+does|\s+is|\s+that)?|"
-    r"symptoms?|causes?|treatment|medicine|cure|prevention|dosage|side\s+effects?|more\s+details?|"
-    r"is\s+(it|that|this)|can\s+(it|that|this)|what\s+is\s+(it|that|this))\b",
     re.IGNORECASE,
 )
 
@@ -418,15 +415,17 @@ _ANSWER_CACHE_MAX = 128
 
 def _get_cached_answer(msg: str, lang: str = "en") -> str | None:
     key = f"{lang}::" + " ".join(msg.lower().split())
-    return _answer_cache.get(key)
+    with cache_lock:
+        return _answer_cache.get(key)
 
 
 def _set_cached_answer(msg: str, answer: str, lang: str = "en") -> None:
     key = f"{lang}::" + " ".join(msg.lower().split())
-    if len(_answer_cache) >= _ANSWER_CACHE_MAX:
-        oldest = next(iter(_answer_cache))
-        _answer_cache.pop(oldest, None)
-    _answer_cache[key] = answer
+    with cache_lock:
+        if len(_answer_cache) >= _ANSWER_CACHE_MAX:
+            oldest = next(iter(_answer_cache))
+            _answer_cache.pop(oldest, None)
+        _answer_cache[key] = answer
 
 
 def _finalize_language(text: str, target_lang: str, is_local: bool) -> str:
@@ -451,7 +450,7 @@ def run_rag_with_history(msg: str, chat_history: list, preferred_lang: str = "en
 
     # Fast path: serve structured ChatGPT-style care guides instantly in local mode
     guide = find_care_guide(clean_msg)
-    model_is_gemini = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+    model_is_gemini = bool(get_gemini_api_key())
     if guide and not model_is_gemini:
         cached = _get_cached_answer(clean_msg, target_lang)
         if cached:
@@ -465,11 +464,12 @@ def run_rag_with_history(msg: str, chat_history: list, preferred_lang: str = "en
         cached = _get_cached_answer(clean_msg, target_lang)
         if cached:
             return cached
-        learned = find_learned_answer(clean_msg)
-        if learned:
-            answer = _finalize_language(learned, target_lang, is_local=True)
-            _set_cached_answer(clean_msg, answer, target_lang)
-            return answer
+        if not model_is_gemini:
+            learned = find_learned_answer(clean_msg)
+            if learned:
+                answer = _finalize_language(learned, target_lang, is_local=True)
+                _set_cached_answer(clean_msg, answer, target_lang)
+                return answer
 
     init_rag()
     docsearch = _rag_state["docsearch"]
@@ -834,8 +834,9 @@ def admin_train_history():
     upsert_pinecone = bool(payload.get("upsert_pinecone", False))
     try:
         stats = train_from_history_file(HISTORY_FILE, LEARNED_QA_FILE, upsert_pinecone=upsert_pinecone)
-        # Clear cached answers so newly learned entries take effect right away
-        _answer_cache.clear()
+        # Clear cached answers thread-safely so newly learned entries take effect right away
+        with cache_lock:
+            _answer_cache.clear()
         return jsonify(stats)
     except Exception:
         logger.exception("Failed to train from chat history")
@@ -991,9 +992,10 @@ def chat():
 
 @app.route("/<path:filename>")
 def static_root_files(filename: str):
-    target = (FRONTEND_DIST / filename).resolve()
-    if target.is_file() and str(target).startswith(str(FRONTEND_DIST.resolve())):
-        return send_from_directory(str(FRONTEND_DIST), filename)
+    dist_root = FRONTEND_DIST.resolve()
+    target = (dist_root / filename).resolve()
+    if target.is_file() and target.is_relative_to(dist_root):
+        return send_from_directory(str(dist_root), filename)
     return render_template("index.html")
 
 
