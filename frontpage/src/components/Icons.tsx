@@ -8,17 +8,15 @@ export function BrandMark({ size = 18, className }: IconProps) {
     <svg
       width={size}
       height={size}
-      viewBox="0 0 24 24"
+      viewBox="0 0 100 100"
       fill="none"
       stroke="currentColor"
-      strokeWidth="2.2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
+      strokeWidth="6.2"
+      strokeLinejoin="miter"
       className={className}
       aria-hidden="true"
     >
-      <path d="M12 5v14M5 12h14" />
-      <circle cx="12" cy="12" r="9.5" strokeWidth="1.6" opacity="0.45" />
+      <path d="M 42.40 11.00 L 57.60 11.00 L 57.60 36.84 L 79.97 23.92 L 87.57 37.08 L 65.20 50.00 L 87.57 62.92 L 79.97 76.08 L 57.60 63.16 L 57.60 89.00 L 42.40 89.00 L 42.40 63.16 L 20.03 76.08 L 12.43 62.92 L 34.80 50.00 L 12.43 37.08 L 20.03 23.92 L 42.40 36.84 Z" />
     </svg>
   );
 }

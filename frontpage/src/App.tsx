@@ -1118,6 +1118,7 @@ export default function App() {
                 onClick={() => setModelPopoverOpen((prev) => !prev)}
                 aria-expanded={modelPopoverOpen}
               >
+                <BrandMark size={19} className="header-brand-mark" />
                 <span>Medic-ChatBot</span>
                 <ChevronDownIcon size={16} />
               </button>
@@ -1176,6 +1177,9 @@ export default function App() {
         {isEmptyChat ? (
           <section className="welcome-view">
             <div className="welcome-inner">
+              <div className="welcome-logo-mark" aria-hidden="true">
+                <BrandMark size={44} />
+              </div>
               <h1>What can I help with?</h1>
               <div className="welcome-composer-wrap">{renderComposer()}</div>
               <div className="quick-chips">

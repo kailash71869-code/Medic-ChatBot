@@ -41,6 +41,11 @@ jobs:
       - name: Type-check and build frontend
         run: npm run build
 
+      - name: Verify logo assets are bundled
+        run: |
+          test -f dist/logo.svg
+          test -f dist/logo.png
+
       - name: Upload frontend dist artifact
         uses: actions/upload-artifact@v4
         with:

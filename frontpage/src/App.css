@@ -527,7 +527,7 @@ body,
 .model-selector-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
   padding: 7px 11px;
   border-radius: 10px;
   border: none;
@@ -538,6 +538,11 @@ body,
   letter-spacing: -0.015em;
   cursor: pointer;
   transition: background 0.12s ease;
+}
+
+.header-brand-mark {
+  color: var(--text-primary);
+  flex-shrink: 0;
 }
 
 .model-selector-btn:hover {
@@ -562,6 +567,16 @@ body,
   flex-direction: column;
   align-items: center;
   padding-bottom: 48px;
+}
+
+.welcome-logo-mark {
+  width: 60px;
+  height: 60px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-primary);
+  margin-bottom: 14px;
 }
 
 .welcome-inner h1 {
@@ -654,7 +669,7 @@ body,
   border-radius: 50%;
   border: 1px solid var(--border-subtle);
   background: transparent;
-  color: var(--accent);
+  color: var(--text-primary);
   display: flex;
   align-items: center;
   justify-content: center;
