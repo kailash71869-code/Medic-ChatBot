@@ -479,9 +479,10 @@ def run_rag_with_history(msg: str, chat_history: list, preferred_lang: str = "en
     has_medical_history = False
     for m in reversed(chat_history):
         if isinstance(m, HumanMessage):
+            content_text = m.content if isinstance(m.content, str) else str(m.content)
             if not last_user_msg:
-                last_user_msg = m.content
-            if MEDICAL_REGEX.search(m.content) or find_care_guide(m.content):
+                last_user_msg = content_text
+            if MEDICAL_REGEX.search(content_text) or find_care_guide(content_text):
                 has_medical_history = True
 
     is_followup = bool(last_user_msg) and bool(STRICT_FOLLOWUP_PATTERN.search(clean_msg))
