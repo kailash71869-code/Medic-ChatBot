@@ -59,6 +59,7 @@ jobs:
     env:
       HISTORY_FILE: /tmp/ci_chat_history.json
       USERS_FILE: /tmp/ci_users.json
+      LEARNED_QA_FILE: /tmp/ci_learned_qa.jsonl
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -84,11 +85,14 @@ jobs:
           python - <<'EOF'
           import app as m
 
-          # Medical filter checks (no false-positive substrings)
+          # Medical filter checks (no false-positive substrings or off-topic leaks even after medical history)
           assert not m.is_medical_query("What year is it?", 0.1, False)
           assert not m.is_medical_query("How to learn Python?", 0.1, False)
           assert not m.is_medical_query("Tell me about the weather", 0.1, False)
           assert not m.is_medical_query("Who is the president of France?", 0.1, True)
+          assert not m.is_medical_query("what is docker", 0.50, True)
+          assert not m.is_medical_query("what is docker", 0.65, False)
+          assert not m.is_medical_query("tell me a joke", 0.50, True)
           assert m.is_medical_query("I have a fever and earache", 0.1, False)
           assert m.is_medical_query("What are symptoms of diabetes?", 0.1, False)
           assert m.is_medical_query("how to cure that?", 0.1, True)
@@ -168,12 +172,86 @@ jobs:
           assert guide is not None and guide["title"] == "Headache"
           formatted = format_care_guide(guide)
           assert "Paracetamol" in formatted and "(800)" not in formatted
+
+          # Language detection & admin user list (must never expose password_hash)
+          from src.medical_answer import detect_requested_language
+          assert detect_requested_language("What is fever in Tamil?", "en") == "ta"
+          assert detect_requested_language("What is fever?", "hi") == "hi"
+          assert detect_requested_language("What is fever?", "en") == "en"
+          admin_res = auth_client.get("/admin/users", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+          assert admin_res.status_code == 200
+          admin_json = admin_res.get_json()
+          assert admin_json["count"] >= 1
+          assert all("password_hash" not in u for u in admin_json["users"])
+
+          # Train-from-history & languages smoke tests
+          assert client.get("/languages").status_code == 200
+          tr = auth_client.post("/admin/train-history", json={}, environ_base={"REMOTE_ADDR": "127.0.0.1"})
+          assert tr.status_code == 200 and "learned_pairs" in tr.get_json()
+          ts = auth_client.get("/admin/training-stats", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+          assert ts.status_code == 200
           print("Backend CI smoke tests passed!")
           EOF
 
+  e2e-playwright:
+    name: E2E Browser Tests (Playwright)
+    needs: [frontend-ci, backend-ci]
+    runs-on: ubuntu-latest
+    env:
+      HISTORY_FILE: /tmp/e2e_chat_history.json
+      USERS_FILE: /tmp/e2e_users.json
+      LEARNED_QA_FILE: /tmp/e2e_learned_qa.jsonl
+      PORT: "8080"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontpage/dist
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -r requirements.txt
+
+      - name: Setup Node.js & Playwright
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Playwright Chromium
+        working-directory: e2e
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+
+      - name: Start server and run Playwright E2E tests
+        run: |
+          python app.py > /tmp/server.log 2>&1 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/health > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          cd e2e && npm test
+
   docker-build-push:
     name: Build & Publish Docker Image (GHCR)
-    needs: [frontend-ci, backend-ci]
+    needs: [frontend-ci, backend-ci, e2e-playwright]
     runs-on: ubuntu-latest
     permissions:
       contents: read

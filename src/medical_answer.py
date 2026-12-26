@@ -465,3 +465,144 @@ def search_medical_web(msg: str) -> tuple[str, str] | None:
     if not topic:
         return None
     return _cached_web_lookup(topic)
+
+
+# ============ MULTI-LANGUAGE SUPPORT (DEFAULT: ENGLISH) ============
+
+SUPPORTED_LANGUAGES: dict[str, str] = {
+    "en": "English",
+    "ta": "Tamil",
+    "hi": "Hindi",
+    "te": "Telugu",
+    "ml": "Malayalam",
+    "kn": "Kannada",
+    "bn": "Bengali",
+    "mr": "Marathi",
+    "ur": "Urdu",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "pt": "Portuguese",
+    "ar": "Arabic",
+    "zh-CN": "Chinese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "ru": "Russian",
+}
+
+LANGUAGE_NAME_TO_CODE: dict[str, str] = {
+    "english": "en",
+    "tamil": "ta",
+    "tanglish": "ta",
+    "hindi": "hi",
+    "hinglish": "hi",
+    "telugu": "te",
+    "malayalam": "ml",
+    "kannada": "kn",
+    "bengali": "bn",
+    "bangla": "bn",
+    "marathi": "mr",
+    "urdu": "ur",
+    "spanish": "es",
+    "french": "fr",
+    "german": "de",
+    "portuguese": "pt",
+    "arabic": "ar",
+    "chinese": "zh-CN",
+    "mandarin": "zh-CN",
+    "japanese": "ja",
+    "korean": "ko",
+    "russian": "ru",
+}
+
+EXPLICIT_LANG_REGEX = re.compile(
+    r"\b(?:in|to|into|translate\s+to|explain\s+in|answer\s+in|reply\s+in|say\s+in)\s+"
+    r"(english|tamil|tanglish|hindi|hinglish|telugu|malayalam|kannada|bengali|bangla|"
+    r"marathi|urdu|spanish|french|german|portuguese|arabic|chinese|mandarin|japanese|korean|russian)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_requested_language(msg: str, preferred_lang: str = "en") -> str:
+    """Detect language from explicit prompt instruction, script range, or user selection (default 'en')."""
+    explicit = EXPLICIT_LANG_REGEX.search(msg)
+    if explicit:
+        code = LANGUAGE_NAME_TO_CODE.get(explicit.group(1).lower())
+        if code:
+            return code
+
+    # Script detection for non-Latin scripts typed directly by the user
+    if any("\u0B80" <= ch <= "\u0BFF" for ch in msg):
+        return "ta"
+    if any("\u0900" <= ch <= "\u097F" for ch in msg):
+        return "hi"
+    if any("\u0C00" <= ch <= "\u0C7F" for ch in msg):
+        return "te"
+    if any("\u0D00" <= ch <= "\u0D7F" for ch in msg):
+        return "ml"
+    if any("\u0C80" <= ch <= "\u0CFF" for ch in msg):
+        return "kn"
+    if any("\u0980" <= ch <= "\u09FF" for ch in msg):
+        return "bn"
+    if any("\u0600" <= ch <= "\u06FF" for ch in msg):
+        return "ar"
+    if any("\u4E00" <= ch <= "\u9FFF" for ch in msg):
+        return "zh-CN"
+    if any("\u3040" <= ch <= "\u30FF" for ch in msg):
+        return "ja"
+    if any("\uAC00" <= ch <= "\uD7AF" for ch in msg):
+        return "ko"
+    if any("\u0400" <= ch <= "\u04FF" for ch in msg):
+        return "ru"
+
+    norm = (preferred_lang or "en").strip()
+    return norm if norm in SUPPORTED_LANGUAGES else "en"
+
+
+def strip_language_instruction(msg: str) -> str:
+    """Remove trailing 'in Tamil' / 'explain in Hindi' directive before medical topic search."""
+    cleaned = EXPLICIT_LANG_REGEX.sub(" ", msg)
+    return " ".join(cleaned.split()).strip() or msg
+
+
+@lru_cache(maxsize=256)
+def _translate_chunk(text: str, target_lang: str) -> str:
+    if not text.strip() or target_lang == "en":
+        return text
+    url = (
+        "https://translate.googleapis.com/translate_a/single?client=gtx"
+        f"&sl=en&tl={urllib.parse.quote(target_lang)}&dt=t&q={urllib.parse.quote(text)}"
+    )
+    data = _fetch_json(url)
+    if not isinstance(data, list) or not data or not isinstance(data[0], list):
+        return text
+    parts = [str(seg[0]) for seg in data[0] if isinstance(seg, list) and seg and seg[0]]
+    return "".join(parts).strip() or text
+
+
+def translate_markdown(text: str, target_lang: str) -> str:
+    """Translate markdown text to target_lang while preserving headings, bullets, and structure."""
+    if not text or not target_lang or target_lang == "en":
+        return text
+    # Avoid breaking markdown link URLs or formatting syntax by translating line by line
+    lines = text.split("\n")
+    out: list[str] = []
+    for line in lines:
+        if not line.strip():
+            out.append("")
+            continue
+        m = re.match(r"^(\s*(?:#{1,3}\s+|[-*•]\s+|>\s+|\d+[.)]\s+)?)(.*)$", line)
+        prefix, body = (m.group(1), m.group(2)) if m else ("", line)
+        if not body.strip() or "http://" in body or "https://" in body:
+            out.append(line)
+            continue
+        # Preserve bold ** markers cleanly
+        bold_plain = body.replace("**", "")
+        translated = _translate_chunk(bold_plain, target_lang)
+        if body.startswith("**") and ":" in body:
+            translated = translated.replace(":", ":**", 1)
+            translated = "**" + translated
+        elif body.startswith("**") and body.endswith("**"):
+            translated = f"**{translated}**"
+        out.append(f"{prefix}{translated}")
+    return "\n".join(out)

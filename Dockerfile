@@ -18,6 +18,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/app/.cache/huggingface \
     HISTORY_FILE=/app/data/chat_history.json \
     USERS_FILE=/app/data/users.json \
+    LEARNED_QA_FILE=/app/data/learned_medical_qa.jsonl \
     PORT=8080
 
 WORKDIR /app

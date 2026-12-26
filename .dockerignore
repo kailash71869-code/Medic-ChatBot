@@ -14,6 +14,7 @@ frontpage/node_modules
 frontpage/dist
 frontpage/tsconfig.tsbuildinfo
 chat_history.json
+learned_medical_qa.jsonl
 users.json
 .session_secret
 research

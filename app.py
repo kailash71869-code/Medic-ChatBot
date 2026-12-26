@@ -38,18 +38,28 @@ from src.helper import (
     load_llm,
 )
 from src.medical_answer import (
+    SUPPORTED_LANGUAGES,
     clean_pdf_chunk,
+    detect_requested_language,
     filter_clean_sentences,
     find_care_guide,
     format_care_guide,
     is_junk_chunk,
     search_medical_web,
+    strip_language_instruction,
+    translate_markdown,
 )
 from src.prompt import seq2seq_prompt_template, system_prompt
+from src.train_from_history import (
+    find_learned_answer,
+    get_training_stats,
+    train_from_history_file,
+)
 
 FRONTEND_DIST = BASE_DIR / "frontpage" / "dist"
 HISTORY_FILE = Path(os.environ.get("HISTORY_FILE", str(BASE_DIR / "chat_history.json")))
 USERS_FILE = Path(os.environ.get("USERS_FILE", str(BASE_DIR / "users.json")))
+LEARNED_QA_FILE = Path(os.environ.get("LEARNED_QA_FILE", str(BASE_DIR / "learned_medical_qa.jsonl")))
 INDEX_NAME = os.environ.get("PINECONE_INDEX_NAME", "medical-chatbot")
 
 
@@ -121,8 +131,35 @@ _rag_state: dict = {
 }
 
 NON_MEDICAL_MSG = (
-    "I'm **Medic-ChatBot**, a medical reference assistant. "
-    "Please ask a medical or health-related question — such as symptoms, conditions, treatments, or medications."
+    "I'm **Medic-ChatBot**, and I only answer **medical and health-related** questions — "
+    "such as symptoms, diseases, treatments, medicines, nutrition, or first aid.\n\n"
+    "Please ask a medical question (in English or any language you prefer), and I'll be glad to help!"
+)
+
+# Explicit non-medical blocklist ensures off-topic questions like "what is docker" are always rejected
+NON_MEDICAL_REGEX = re.compile(
+    r"\b("
+    r"docker|kubernetes|k8s|container|containers|dockerfile|devops|ci/cd|cicd|jenkins|terraform|"
+    r"python|javascript|typescript|java|golang|rust|ruby|php|swift|kotlin|html|css|sql|nosql|"
+    r"mongodb|postgres|mysql|redis|react|angular|vue|nextjs|nodejs|django|flask|fastapi|"
+    r"git|github|gitlab|bitbucket|linux|ubuntu|debian|windows|macos|android|ios|api|rest|graphql|"
+    r"vscode|programming|coding|software|hardware|laptop|computer|cpu|gpu|ram|ssd|wifi|router|"
+    r"blockchain|bitcoin|crypto|ethereum|nft|chatgpt|openai|machine\s+learning|algorithm|"
+    r"football|soccer|cricket|basketball|tennis|fifa|ipl|movie|movies|netflix|song|songs|music|"
+    r"actor|actress|celebrity|game|games|gaming|pubg|minecraft|gta|playstation|xbox|"
+    r"president|prime\s+minister|election|politics|parliament|stock\s+market|forex|loan|tax|"
+    r"weather|temperature\s+today|forecast|capital\s+of|history\s+of\s+war|math|algebra|calculus|"
+    r"poem|story|joke|jokes|essay|resume|interview\s+questions|car|bike|motorcycle|flight|hotel"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Only genuine pronoun/medical follow-ups inherit the previous medical turn
+STRICT_FOLLOWUP_PATTERN = re.compile(
+    r"\b(it|that|this|those|these|them|its|above|previous|more\s+details?|explain\s+more|"
+    r"how\s+to\s+(cure|treat|prevent|manage)|what\s+about\s+(kids|children|adults|pregnancy)|"
+    r"side\s+effects?|dosage|repeat|say\s+(it|that)\s+again)\b",
+    re.IGNORECASE,
 )
 
 GREETING_PATTERN = re.compile(
@@ -235,8 +272,12 @@ def init_rag() -> None:
 
 
 def start_rag_warmup() -> None:
-    """Warm up embeddings, Pinecone, and LLM in a background thread so HTTP opens immediately."""
+    """Warm up learned history memory, embeddings, Pinecone, and LLM in background."""
     def _warmup() -> None:
+        try:
+            train_from_history_file(HISTORY_FILE, LEARNED_QA_FILE, upsert_pinecone=False)
+        except Exception:
+            logger.exception("Learned history warmup warning.")
         _rag_state["initializing"] = True
         try:
             init_rag()
@@ -273,11 +314,16 @@ def get_conversational_reply(msg: str) -> str | None:
 
 
 def is_medical_query(msg: str, top_score: float, has_medical_history: bool) -> bool:
+    if NON_MEDICAL_REGEX.search(msg) and not MEDICAL_REGEX.search(msg):
+        return False
     if MEDICAL_REGEX.search(msg):
         return True
-    if has_medical_history and (FOLLOWUP_PATTERN.search(msg) or len(msg.split()) <= 5):
+    if find_care_guide(msg):
         return True
-    return top_score >= 0.45
+    if has_medical_history and STRICT_FOLLOWUP_PATTERN.search(msg):
+        return True
+    # Stricter threshold avoids unrelated terms (like "docker") matching heart/medical passages
+    return top_score >= 0.56
 
 
 def clean_pdf_text(text: str) -> str:
@@ -370,41 +416,60 @@ _answer_cache: dict[str, str] = {}
 _ANSWER_CACHE_MAX = 128
 
 
-def _get_cached_answer(msg: str) -> str | None:
-    key = " ".join(msg.lower().split())
+def _get_cached_answer(msg: str, lang: str = "en") -> str | None:
+    key = f"{lang}::" + " ".join(msg.lower().split())
     return _answer_cache.get(key)
 
 
-def _set_cached_answer(msg: str, answer: str) -> None:
-    key = " ".join(msg.lower().split())
+def _set_cached_answer(msg: str, answer: str, lang: str = "en") -> None:
+    key = f"{lang}::" + " ".join(msg.lower().split())
     if len(_answer_cache) >= _ANSWER_CACHE_MAX:
-        # Evict oldest entry (dict preserves insertion order)
         oldest = next(iter(_answer_cache))
         _answer_cache.pop(oldest, None)
     _answer_cache[key] = answer
 
 
-def run_rag_with_history(msg: str, chat_history: list) -> str:
-    conversational = get_conversational_reply(msg)
-    if conversational:
-        return conversational
+def _finalize_language(text: str, target_lang: str, is_local: bool) -> str:
+    if not target_lang or target_lang == "en":
+        return text
+    if is_local:
+        return translate_markdown(text, target_lang)
+    return text
 
-    # Fast path: serve structured ChatGPT-style care guides instantly (<50ms) when in local mode
-    guide = find_care_guide(msg)
+
+def run_rag_with_history(msg: str, chat_history: list, preferred_lang: str = "en") -> str:
+    target_lang = detect_requested_language(msg, preferred_lang)
+    clean_msg = strip_language_instruction(msg)
+
+    conversational = get_conversational_reply(clean_msg)
+    if conversational:
+        return _finalize_language(conversational, target_lang, is_local=True)
+
+    # Immediately reject clearly non-medical topics (e.g. "what is docker") before any RAG/model work
+    if NON_MEDICAL_REGEX.search(clean_msg) and not MEDICAL_REGEX.search(clean_msg):
+        return _finalize_language(NON_MEDICAL_MSG, target_lang, is_local=True)
+
+    # Fast path: serve structured ChatGPT-style care guides instantly in local mode
+    guide = find_care_guide(clean_msg)
     model_is_gemini = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
     if guide and not model_is_gemini:
-        cached = _get_cached_answer(msg)
+        cached = _get_cached_answer(clean_msg, target_lang)
         if cached:
             return cached
         answer = format_care_guide(guide)
-        _set_cached_answer(msg, answer)
+        answer = _finalize_language(answer, target_lang, is_local=True)
+        _set_cached_answer(clean_msg, answer, target_lang)
         return answer
 
-    # Fast cache hit for repeated standalone questions (no follow-up history dependency)
     if not chat_history:
-        cached = _get_cached_answer(msg)
+        cached = _get_cached_answer(clean_msg, target_lang)
         if cached:
             return cached
+        learned = find_learned_answer(clean_msg)
+        if learned:
+            answer = _finalize_language(learned, target_lang, is_local=True)
+            _set_cached_answer(clean_msg, answer, target_lang)
+            return answer
 
     init_rag()
     docsearch = _rag_state["docsearch"]
@@ -418,20 +483,21 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
         if isinstance(m, HumanMessage):
             if not last_user_msg:
                 last_user_msg = m.content
-            if MEDICAL_REGEX.search(m.content):
+            if MEDICAL_REGEX.search(m.content) or find_care_guide(m.content):
                 has_medical_history = True
 
-    is_short_followup = bool(last_user_msg) and (
-        bool(FOLLOWUP_PATTERN.search(msg)) or len(msg.split()) <= 4
-    )
-    search_query = f"{last_user_msg} {msg}".strip() if is_short_followup else msg
+    is_followup = bool(last_user_msg) and bool(STRICT_FOLLOWUP_PATTERN.search(clean_msg))
+    search_query = f"{last_user_msg} {clean_msg}".strip() if is_followup else clean_msg
 
-    docs_with_scores = docsearch.similarity_search_with_score(search_query, k=5)
+    # For follow-up queries like "explain in Tamil" when previous msg was medical, answer about previous topic
+    effective_msg = search_query if is_followup and not MEDICAL_REGEX.search(clean_msg) else clean_msg
+
+    docs_with_scores = docsearch.similarity_search_with_score(effective_msg, k=5)
     raw_docs = [doc for doc, _ in docs_with_scores]
     top_score = float(docs_with_scores[0][1]) if docs_with_scores else 0.0
 
-    if not is_medical_query(msg, top_score, has_medical_history):
-        return NON_MEDICAL_MSG
+    if not is_medical_query(clean_msg, top_score, has_medical_history):
+        return _finalize_language(NON_MEDICAL_MSG, target_lang, is_local=True)
 
     # Keep only clean prose chunks (strictly drop addresses, phone numbers, book lists)
     clean_docs = []
@@ -445,8 +511,7 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
         if len(clean_docs) >= 2:
             break
 
-    # Fetch authoritative web medical summary (cached, 2s timeout)
-    web_result = search_medical_web(msg)
+    web_result = search_medical_web(effective_msg)
 
     context_parts = cleaned_texts[:2]
     if web_result:
@@ -455,25 +520,40 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
 
     if is_local:
         if not context_text.strip():
-            return format_chatgpt_fallback(msg, clean_docs, web_result)
-        prompt_text = seq2seq_prompt_template.format(context=context_text, input=msg)
+            final = format_chatgpt_fallback(effective_msg, clean_docs, web_result)
+            final = _finalize_language(final, target_lang, is_local=True)
+            if not chat_history:
+                _set_cached_answer(clean_msg, final, target_lang)
+            return final
+        prompt_text = seq2seq_prompt_template.format(context=context_text, input=effective_msg)
         raw_answer = llm.invoke(prompt_text)
         answer = clean_answer_text(str(raw_answer))
     else:
+        lang_name = SUPPORTED_LANGUAGES.get(target_lang, "English")
+        lang_instruction = (
+            f"Respond ONLY in {lang_name}. Keep medical terms clear and natural in {lang_name}."
+            if target_lang != "en"
+            else "Respond in clear, natural English."
+        )
         chain_docs = clean_docs[:2]
         if web_result:
             from langchain_core.documents import Document
 
             chain_docs = [Document(page_content=web_result[0])] + chain_docs
         raw_answer = qa_chain.invoke(
-            {"input": msg, "chat_history": chat_history, "context": chain_docs}
+            {
+                "input": effective_msg,
+                "chat_history": chat_history,
+                "context": chain_docs,
+                "language_instruction": lang_instruction,
+            }
         )
         answer = clean_answer_text(str(raw_answer))
 
     if is_low_quality_answer(answer):
-        final = format_chatgpt_fallback(msg, clean_docs, web_result, partial_answer="")
+        final = format_chatgpt_fallback(effective_msg, clean_docs, web_result, partial_answer="")
     elif len(answer.split()) < 22:
-        final = format_chatgpt_fallback(msg, clean_docs, web_result, partial_answer=answer)
+        final = format_chatgpt_fallback(effective_msg, clean_docs, web_result, partial_answer=answer)
     elif web_result and web_result[1] and is_local:
         final = (
             f"{answer}\n\n"
@@ -483,8 +563,9 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
     else:
         final = answer
 
+    final = _finalize_language(final, target_lang, is_local=is_local)
     if not chat_history:
-        _set_cached_answer(msg, final)
+        _set_cached_answer(clean_msg, final, target_lang)
     return final
 
 
@@ -693,6 +774,81 @@ def auth_logout():
     return jsonify({"ok": True})
 
 
+def _check_admin_access():
+    """Localhost-only unless ADMIN_KEY is configured in environment."""
+    configured_key = os.environ.get("ADMIN_KEY", "").strip()
+    if configured_key:
+        provided = request.headers.get("X-Admin-Key") or request.args.get("key", "")
+        if provided != configured_key:
+            return jsonify({"error": "Unauthorized"}), 401
+        return None
+    remote = request.remote_addr or ""
+    if remote not in ("127.0.0.1", "::1", "localhost"):
+        return jsonify({"error": "Admin view is restricted to localhost unless ADMIN_KEY is set."}), 403
+    return None
+
+
+@app.route("/admin/users", methods=["GET"])
+def admin_list_users():
+    """Return registered users (never password hashes). Localhost-only unless ADMIN_KEY is set."""
+    denied = _check_admin_access()
+    if denied is not None:
+        return denied
+
+    with users_lock:
+        users = load_users()
+    with history_lock:
+        history = load_all_history()
+
+    chat_counts: dict[str, int] = {}
+    for chat_session in history.values():
+        owner = chat_session.get("owner_id")
+        if owner:
+            chat_counts[owner] = chat_counts.get(owner, 0) + 1
+
+    items = []
+    for record in users.values():
+        pub = public_user(record)
+        pub["created_at"] = record.get("created_at", 0)
+        pub["chat_count"] = chat_counts.get(record["id"], 0)
+        items.append(pub)
+    items.sort(key=lambda u: u.get("created_at", 0), reverse=True)
+    return jsonify({"count": len(items), "users": items})
+
+
+@app.route("/admin/training-stats", methods=["GET"])
+def admin_training_stats():
+    denied = _check_admin_access()
+    if denied is not None:
+        return denied
+    return jsonify(get_training_stats(LEARNED_QA_FILE))
+
+
+@app.route("/admin/train-history", methods=["POST"])
+def admin_train_history():
+    """Extract clean medical Q&As from all users' history and update learned memory + JSONL export."""
+    denied = _check_admin_access()
+    if denied is not None:
+        return denied
+    payload = request.get_json(silent=True) or {}
+    upsert_pinecone = bool(payload.get("upsert_pinecone", False))
+    try:
+        stats = train_from_history_file(HISTORY_FILE, LEARNED_QA_FILE, upsert_pinecone=upsert_pinecone)
+        # Clear cached answers so newly learned entries take effect right away
+        _answer_cache.clear()
+        return jsonify(stats)
+    except Exception:
+        logger.exception("Failed to train from chat history")
+        return jsonify({"error": "Training from history failed. Check server logs."}), 500
+
+
+@app.route("/languages", methods=["GET"])
+def get_languages():
+    return jsonify(
+        [{"code": code, "name": name} for code, name in SUPPORTED_LANGUAGES.items()]
+    )
+
+
 @app.route("/history", methods=["GET"])
 def get_history():
     user = get_current_user()
@@ -763,11 +919,13 @@ def chat():
     msg = request.form.get("msg")
     session_id = request.form.get("session_id")
     regenerate = request.form.get("regenerate") == "true"
+    preferred_lang = request.form.get("language") or "en"
 
     if not msg:
         json_data = request.get_json(silent=True) or {}
         msg = json_data.get("msg") or request.args.get("msg", "")
         session_id = session_id or json_data.get("session_id") or request.args.get("session_id")
+        preferred_lang = json_data.get("language") or request.args.get("language") or preferred_lang
         if "regenerate" in json_data:
             regenerate = bool(json_data.get("regenerate"))
 
@@ -776,6 +934,7 @@ def chat():
         return "Please enter a question.", 400
 
     session_id = str(session_id or "default").strip()[:100]
+    preferred_lang = str(preferred_lang or "en").strip()
     user = get_current_user()
     user_id = user["id"] if user else None
 
@@ -798,7 +957,7 @@ def chat():
         chat_history = to_langchain_messages(prior_turns)
 
     try:
-        answer = run_rag_with_history(msg, chat_history)
+        answer = run_rag_with_history(msg, chat_history, preferred_lang=preferred_lang)
     except Exception:
         logger.exception("Error while generating medical response")
         return "Sorry, the assistant encountered a backend error. Please check your API keys and server logs.", 500

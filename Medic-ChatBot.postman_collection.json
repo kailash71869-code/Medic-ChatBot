@@ -1,0 +1,160 @@
+{
+  "info": {
+    "name": "Medic-ChatBot API",
+    "description": "Complete Postman collection to test every Medic-ChatBot endpoint (health, auth, admin, chat, multi-language, history, and training).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080", "type": "string" },
+    { "key": "sessionId", "value": "postman_test_session", "type": "string" },
+    { "key": "adminKey", "value": "", "type": "string" }
+  ],
+  
+  "item": [
+    {
+      "name": "Health Check",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/health"
+      }
+    },
+    {
+      "name": "Supported Languages",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/languages"
+      }
+    },
+    {
+      "name": "Auth - Sign Up (Email or Phone)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"name\": \"Postman Tester\",\n  \"identifier\": \"tester@example.com\",\n  \"password\": \"secret123\"\n}"
+        },
+        "url": "{{baseUrl}}/auth/signup"
+      }
+    },
+    {
+      "name": "Auth - Login (Email or Phone)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"identifier\": \"tester@example.com\",\n  \"password\": \"secret123\"\n}"
+        },
+        "url": "{{baseUrl}}/auth/login"
+      }
+    },
+    {
+      "name": "Auth - Current User",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/auth/me"
+      }
+    },
+    {
+      "name": "Auth - Logout",
+      "request": {
+        "method": "POST",
+        "url": "{{baseUrl}}/auth/logout"
+      }
+    },
+    {
+      "name": "Chat - Medical Question (English)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"msg\": \"I have a headache, what medicine is good?\",\n  \"session_id\": \"{{sessionId}}\",\n  \"language\": \"en\"\n}"
+        },
+        "url": "{{baseUrl}}/get"
+      }
+    },
+    {
+      "name": "Chat - Medical Question (Tamil)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"msg\": \"What is fever in Tamil?\",\n  \"session_id\": \"{{sessionId}}\",\n  \"language\": \"ta\"\n}"
+        },
+        "url": "{{baseUrl}}/get"
+      }
+    },
+    {
+      "name": "Chat - Off-Topic Refusal (Docker)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"msg\": \"what is docker\",\n  \"session_id\": \"{{sessionId}}\"\n}"
+        },
+        "url": "{{baseUrl}}/get"
+      }
+    },
+    {
+      "name": "History - List All Sessions",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/history"
+      }
+    },
+    {
+      "name": "History - Rename Session",
+      "request": {
+        "method": "PATCH",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"title\": \"Postman Renamed Chat\"\n}"
+        },
+        "url": "{{baseUrl}}/history/{{sessionId}}"
+      }
+    },
+    {
+      "name": "History - Delete Session",
+      "request": {
+        "method": "DELETE",
+        "url": "{{baseUrl}}/history/{{sessionId}}"
+      }
+    },
+    {
+      "name": "Admin - View Registered Users",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "X-Admin-Key", "value": "{{adminKey}}" }],
+        "url": "{{baseUrl}}/admin/users"
+      }
+    },
+    {
+      "name": "Admin - Training Stats",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "X-Admin-Key", "value": "{{adminKey}}" }],
+        "url": "{{baseUrl}}/admin/training-stats"
+      }
+    },
+    {
+      "name": "Admin - Train From User History",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "X-Admin-Key", "value": "{{adminKey}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"upsert_pinecone\": false\n}"
+        },
+        "url": "{{baseUrl}}/admin/train-history"
+      }
+    }
+  ]
+}

@@ -16,6 +16,7 @@ import {
   ComposeIcon,
   CopyIcon,
   EditIcon,
+  GlobeIcon,
   LogInIcon,
   LogOutIcon,
   MicIcon,
@@ -31,14 +32,48 @@ import {
   StopIcon,
   SunIcon,
   TrashIcon,
+  UsersIcon,
 } from "./components/Icons";
 import { AuthModal } from "./components/AuthModal";
 import { MarkdownMessage } from "./components/MarkdownMessage";
+import { UsersModal } from "./components/UsersModal";
 import { AuthUser, ChatSession, HealthResponse, ModelInfo, SpeechRecognitionLike } from "./types";
 
 const STORAGE_KEY_PREFIX = "medic_chatbot_sessions_v2_";
 const LEGACY_STORAGE_KEY = "medic_chatbot_sessions_v1";
 const THEME_KEY = "medic_chatbot_theme_v1";
+const LANG_KEY = "medic_chatbot_lang_v1";
+
+const LANGUAGE_OPTIONS = [
+  { code: "en", label: "English", speech: "en-US" },
+  { code: "ta", label: "Tamil (தமிழ்)", speech: "ta-IN" },
+  { code: "hi", label: "Hindi (हिन्दी)", speech: "hi-IN" },
+  { code: "te", label: "Telugu (తెలుగు)", speech: "te-IN" },
+  { code: "ml", label: "Malayalam (മലയാളം)", speech: "ml-IN" },
+  { code: "kn", label: "Kannada (ಕನ್ನಡ)", speech: "kn-IN" },
+  { code: "bn", label: "Bengali (বাংলা)", speech: "bn-IN" },
+  { code: "mr", label: "Marathi (मराठी)", speech: "mr-IN" },
+  { code: "ur", label: "Urdu (اردو)", speech: "ur-PK" },
+  { code: "es", label: "Spanish", speech: "es-ES" },
+  { code: "fr", label: "French", speech: "fr-FR" },
+  { code: "de", label: "German", speech: "de-DE" },
+  { code: "pt", label: "Portuguese", speech: "pt-BR" },
+  { code: "ar", label: "Arabic", speech: "ar-SA" },
+  { code: "zh-CN", label: "Chinese", speech: "zh-CN" },
+  { code: "ja", label: "Japanese", speech: "ja-JP" },
+  { code: "ko", label: "Korean", speech: "ko-KR" },
+  { code: "ru", label: "Russian", speech: "ru-RU" },
+];
+
+function loadInitialLang(): string {
+  try {
+    const saved = localStorage.getItem(LANG_KEY);
+    if (saved && LANGUAGE_OPTIONS.some((l) => l.code === saved)) return saved;
+  } catch {
+    // Ignore storage errors
+  }
+  return "en";
+}
 
 function getStorageKey(userId?: string | null): string {
   return `${STORAGE_KEY_PREFIX}${userId || "guest"}`;
@@ -143,6 +178,8 @@ export default function App() {
   const [isBooting, setIsBooting] = useState(true);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authModalMode, setAuthModalMode] = useState<"login" | "signup" | null>(null);
+  const [usersModalOpen, setUsersModalOpen] = useState(false);
+  const [language, setLanguage] = useState<string>(loadInitialLang);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [sessions, setSessions] = useState<ChatSession[]>(initial.sessions);
   const [activeSessionId, setActiveSessionId] = useState<string>(initial.activeSessionId);
@@ -207,6 +244,14 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LANG_KEY, language);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [language]);
 
   // Persist sessions to localStorage (scoped per account or guest)
   useEffect(() => {
@@ -350,6 +395,7 @@ export default function App() {
         setTemplateMenuOpen(false);
         setProfileMenuOpen(false);
         setAuthModalMode(null);
+        setUsersModalOpen(false);
         setMenuOpenId(null);
         setRenamingId(null);
         setEditingMsgIdx(null);
@@ -427,7 +473,9 @@ export default function App() {
 
     try {
       const recognition = new SpeechRecognitionCtor();
-      recognition.lang = navigator.language || "en-US";
+      const speechLocale =
+        LANGUAGE_OPTIONS.find((l) => l.code === language)?.speech || navigator.language || "en-US";
+      recognition.lang = speechLocale;
       recognition.continuous = false;
       recognition.interimResults = true;
 
@@ -726,6 +774,7 @@ export default function App() {
       const formData = new FormData();
       formData.append("msg", trimmed);
       formData.append("session_id", targetId);
+      formData.append("language", language);
       if (isRegenerate) formData.append("regenerate", "true");
 
       const res = await fetch("/get", {
@@ -821,6 +870,8 @@ export default function App() {
     const plain = text.replace(/[#>*_`]/g, "").replace(/\s+/g, " ").trim();
     if (!plain) return;
     const utterance = new SpeechSynthesisUtterance(plain);
+    utterance.lang =
+      LANGUAGE_OPTIONS.find((l) => l.code === language)?.speech || "en-US";
     utterance.rate = 1;
     utterance.onend = () => setSpeakingKey(null);
     utterance.onerror = () => setSpeakingKey(null);
@@ -1327,6 +1378,34 @@ export default function App() {
                     </div>
                   </div>
                   <div className="popover-divider" />
+                  <label className="popover-lang-row">
+                    <span className="popover-lang-label">
+                      <GlobeIcon size={15} />
+                      <span>Language</span>
+                    </span>
+                    <select
+                      value={language}
+                      onChange={(e) => setLanguage(e.target.value)}
+                      className="popover-lang-select"
+                    >
+                      {LANGUAGE_OPTIONS.map((opt) => (
+                        <option key={opt.code} value={opt.code}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => {
+                      setModelPopoverOpen(false);
+                      setUsersModalOpen(true);
+                    }}
+                  >
+                    <UsersIcon size={15} />
+                    <span>View registered users</span>
+                  </button>
                   <button
                     type="button"
                     className="popover-item"
@@ -1352,6 +1431,17 @@ export default function App() {
           </div>
 
           <div className="topbar-right">
+            {language !== "en" && (
+              <button
+                type="button"
+                className="lang-pill-btn"
+                title="Change response language"
+                onClick={() => setModelPopoverOpen(true)}
+              >
+                <GlobeIcon size={14} />
+                <span>{LANGUAGE_OPTIONS.find((l) => l.code === language)?.code.toUpperCase()}</span>
+              </button>
+            )}
             {!user && (
               <div className="auth-header-btns">
                 <button
@@ -1585,6 +1675,8 @@ export default function App() {
           onClose={() => setAuthModalMode(null)}
         />
       )}
+
+      {usersModalOpen && <UsersModal onClose={() => setUsersModalOpen(false)} />}
     </div>
   );
 }

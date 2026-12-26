@@ -153,6 +153,11 @@ activemq-data/
 users.json
 .session_secret
 chat_history.json
+learned_medical_qa.jsonl
+Data/.indexed_pdfs.json
+e2e/node_modules/
+e2e/test-results/
+e2e/playwright-report/
 
 # Environments
 

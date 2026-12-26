@@ -660,6 +660,142 @@ body,
   color: var(--text-primary);
 }
 
+/* ============ LANGUAGE & USERS MODAL ============ */
+.popover-lang-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.popover-lang-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.popover-lang-select {
+  background: var(--bg-main);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  outline: none;
+  cursor: pointer;
+  max-width: 132px;
+}
+
+.lang-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-right: 4px;
+}
+
+.users-modal-card {
+  max-width: 480px;
+  text-align: left;
+  padding: 24px 24px 20px;
+}
+
+.users-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+  color: var(--text-primary);
+}
+
+.users-modal-head h2 {
+  font-size: 20px;
+  margin-bottom: 2px;
+}
+
+.users-modal-sub {
+  margin-bottom: 0;
+}
+
+.users-empty {
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 14px;
+  padding: 20px 0;
+}
+
+.users-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.users-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-main);
+}
+
+.users-row-main {
+  min-width: 0;
+}
+
+.users-row-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.users-row-id {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.users-row-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.users-chat-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: rgba(16, 163, 127, 0.12);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.users-date {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .profile-row {
   display: flex;
   align-items: center;

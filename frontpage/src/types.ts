@@ -27,6 +27,11 @@ export interface AuthUser {
   identifier: string;
 }
 
+export interface AdminUserRecord extends AuthUser {
+  created_at?: number;
+  chat_count?: number;
+}
+
 export interface HealthResponse {
   status: string;
   rag_ready?: boolean;
