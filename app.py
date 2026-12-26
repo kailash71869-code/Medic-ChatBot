@@ -37,6 +37,14 @@ from src.helper import (
     get_active_model_info,
     load_llm,
 )
+from src.medical_answer import (
+    clean_pdf_chunk,
+    filter_clean_sentences,
+    find_care_guide,
+    format_care_guide,
+    is_junk_chunk,
+    search_medical_web,
+)
 from src.prompt import seq2seq_prompt_template, system_prompt
 
 FRONTEND_DIST = BASE_DIR / "frontpage" / "dist"
@@ -273,18 +281,13 @@ def is_medical_query(msg: str, top_score: float, has_medical_history: bool) -> b
 
 
 def clean_pdf_text(text: str) -> str:
-    text = re.sub(r"GALE ENCYCLOPEDIA OF MEDICINE\s*\d*", " ", text, flags=re.IGNORECASE)
-    text = re.sub(r"GEM\s*-\s*\d+\s*to\s*\d+.*?Page\s*\d+", " ", text, flags=re.IGNORECASE)
-    text = re.sub(r"\(Photograph by[^)]*\)", " ", text, flags=re.IGNORECASE)
-    text = re.sub(r"\bKEY TERMS\b", "", text)
-    return " ".join(text.split())
+    return clean_pdf_chunk(text)
 
 
 def clean_answer_text(text: str) -> str:
     text = re.sub(r"GALE ENCYCLOPEDIA OF MEDICINE\s*\d*", "", text, flags=re.IGNORECASE)
     text = re.sub(r"GEM\s*-\s*\d+\s*to\s*\d+.*?Page\s*\d+", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\(Photograph by[^)]*\)", "", text, flags=re.IGNORECASE)
-    # Normalize trailing spaces per line and excessive blank lines while preserving markdown/paragraphs.
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.replace("\r\n", "\n").split("\n")]
     cleaned = "\n".join(lines)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
@@ -308,41 +311,59 @@ def is_low_quality_answer(answer: str) -> bool:
         return True
     if answer.endswith("?"):
         return True
+    if is_junk_chunk(answer):
+        return True
     words = answer.split()
     if len(words) < 12:
         return True
-    # Detect repetitive loops (e.g., "I don't know. I don't know. ...")
     unique_ratio = len(set(w.lower().strip(".,!?;:") for w in words)) / max(len(words), 1)
     if len(words) >= 8 and unique_ratio < 0.35:
         return True
     return False
 
 
-def format_reference_fallback(docs: list, partial_answer: str = "") -> str:
-    passages: list[str] = []
-    for doc in docs[:2]:
-        cleaned = clean_pdf_text(doc.page_content)
-        if not cleaned:
-            continue
-        if len(cleaned) > 360:
-            snippet = cleaned[:360].rsplit(" ", 1)[0].rstrip(".,;:") + "..."
-        else:
-            snippet = cleaned
-        if snippet not in passages:
-            passages.append(snippet)
+def format_chatgpt_fallback(msg: str, docs: list, web_result: tuple[str, str] | None, partial_answer: str = "") -> str:
+    """Always return a clean, ChatGPT-like structured medical answer — never addresses/citations."""
+    guide = find_care_guide(msg)
+    web_summary, web_source = web_result if web_result else ("", "")
 
-    if not passages:
+    if guide:
+        extra = ""
+        if web_summary:
+            extra = web_summary
+        elif partial_answer and not is_low_quality_answer(partial_answer):
+            extra = partial_answer
+        return format_care_guide(guide, extra_summary=extra, source_label=web_source)
+
+    sections: list[str] = []
+    main_text = ""
+    if partial_answer and not is_low_quality_answer(partial_answer):
+        main_text = partial_answer
+    elif web_summary:
+        main_text = web_summary
+    else:
+        for doc in docs:
+            cleaned = filter_clean_sentences(doc.page_content, max_sentences=4)
+            if cleaned and not is_junk_chunk(cleaned):
+                main_text = cleaned
+                break
+
+    if not main_text:
         return (
-            "I couldn't find enough specific information about that in my medical reference database. "
-            "Try rephrasing with the specific condition, symptom, or medication name.\n\n"
+            "I couldn't find a reliable summary for that exact term right now. "
+            "Try asking with the condition or symptom name (for example: *What helps a headache?* or *Symptoms of dengue*).\n\n"
             "> **Note:** Always consult a qualified healthcare professional for a proper diagnosis and treatment plan."
         )
 
-    bullets = "\n".join(f"- {p}" for p in passages)
-    note = "\n\n> **Note:** Always consult a qualified healthcare professional for a proper diagnosis and treatment plan."
-    if partial_answer and not is_low_quality_answer(partial_answer):
-        return f"{partial_answer}\n\n**Medical Reference Details**\n{bullets}{note}"
-    return f"**Medical Reference Details**\n{bullets}{note}"
+    sections.append(main_text)
+    if web_summary and web_summary not in main_text:
+        sections.append(f"**Additional Medical Summary**\n{web_summary}")
+    if web_source:
+        sections.append(f"*Source: {web_source}*")
+    sections.append(
+        "> **Note:** Always consult a qualified doctor or pharmacist for a proper diagnosis, safe dosing, and personalized treatment plan."
+    )
+    return "\n\n".join(sections)
 
 
 def run_rag_with_history(msg: str, chat_history: list) -> str:
@@ -370,11 +391,11 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
     )
     search_query = f"{last_user_msg} {msg}".strip() if is_short_followup else msg
 
-    docs_with_scores = docsearch.similarity_search_with_score(search_query, k=3)
-    docs = [doc for doc, _ in docs_with_scores]
+    # Retrieve more candidates so bibliography/address/directory chunks can be filtered out
+    docs_with_scores = docsearch.similarity_search_with_score(search_query, k=8)
+    raw_docs = [doc for doc, _ in docs_with_scores]
     top_score = float(docs_with_scores[0][1]) if docs_with_scores else 0.0
 
-    # Keep direct query score check so an old medical chat doesn't unlock unrelated topics.
     direct_score = top_score
     if is_short_followup and search_query != msg:
         direct_check = docsearch.similarity_search_with_score(msg, k=1)
@@ -384,29 +405,65 @@ def run_rag_with_history(msg: str, chat_history: list) -> str:
     if not is_medical_query(msg, direct_score, has_medical_history):
         return NON_MEDICAL_MSG
 
-    cleaned_chunks = [clean_pdf_text(d.page_content) for d in docs if d.page_content]
-    context_text = "\n\n".join(cleaned_chunks[:2])
+    # Keep only clean prose chunks (strictly drop addresses, phone numbers, book lists)
+    clean_docs = []
+    cleaned_texts: list[str] = []
+    for doc in raw_docs:
+        cleaned = clean_pdf_chunk(doc.page_content)
+        if cleaned and not is_junk_chunk(cleaned):
+            doc.page_content = filter_clean_sentences(cleaned, max_sentences=5) or cleaned
+            clean_docs.append(doc)
+            cleaned_texts.append(doc.page_content)
+        if len(clean_docs) >= 3:
+            break
 
-    # Clone cleaned text onto docs for the stuff chain without mutating originals.
-    for doc, cleaned in zip(docs, cleaned_chunks):
-        doc.page_content = cleaned
+    # Fetch authoritative web medical summary (MedlinePlus NIH -> Wikipedia)
+    web_result = search_medical_web(msg)
+    guide = find_care_guide(msg)
+
+    # For everyday conditions in local Flan-T5 mode, give an instant, ChatGPT-quality structured guide
+    # enriched with clean web context (never raw PDF address dumps).
+    if is_local and guide:
+        return format_care_guide(
+            guide,
+            extra_summary=web_result[0] if web_result else "",
+            source_label=web_result[1] if web_result else "",
+        )
+
+    context_parts = cleaned_texts[:2]
+    if web_result:
+        context_parts.insert(0, web_result[0])
+    context_text = "\n\n".join(context_parts)
 
     if is_local:
+        if not context_text.strip():
+            return format_chatgpt_fallback(msg, clean_docs, web_result)
         prompt_text = seq2seq_prompt_template.format(context=context_text, input=msg)
         raw_answer = llm.invoke(prompt_text)
         answer = clean_answer_text(str(raw_answer))
     else:
+        chain_docs = clean_docs[:2]
+        if web_result:
+            from langchain_core.documents import Document
+
+            chain_docs = [Document(page_content=web_result[0])] + chain_docs
         raw_answer = qa_chain.invoke(
-            {"input": msg, "chat_history": chat_history, "context": docs[:2]}
+            {"input": msg, "chat_history": chat_history, "context": chain_docs}
         )
         answer = clean_answer_text(str(raw_answer))
 
     if is_low_quality_answer(answer):
-        return format_reference_fallback(docs, partial_answer="")
+        return format_chatgpt_fallback(msg, clean_docs, web_result, partial_answer="")
 
-    if len(answer.split()) < 22 and docs:
-        return format_reference_fallback(docs, partial_answer=answer)
+    if len(answer.split()) < 22:
+        return format_chatgpt_fallback(msg, clean_docs, web_result, partial_answer=answer)
 
+    if web_result and web_result[1] and is_local:
+        return (
+            f"{answer}\n\n"
+            f"*Source: {web_result[1]}*\n\n"
+            "> **Note:** Always consult a qualified doctor or pharmacist for a proper diagnosis and treatment plan."
+        )
     return answer
 
 

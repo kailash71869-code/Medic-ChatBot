@@ -158,6 +158,16 @@ jobs:
               json={"identifier": "+15551234567", "password": "secretpassword"},
           )
           assert ph_login.status_code == 200
+
+          # Medical answer quality & address/directory junk filter checks
+          from src.medical_answer import clean_pdf_chunk, find_care_guide, format_care_guide, is_junk_chunk
+          junk = "New York, NY: The Guilford Press, 1995. ORGANIZATIONS American Council for Headache Education. 19 Man- tua Road, Mt. Royal, NJ 08061. (800) 255-2243"
+          assert is_junk_chunk(junk)
+          assert "ORGANIZATIONS" not in clean_pdf_chunk(junk)
+          guide = find_care_guide("I have a bad headache what medicine is good")
+          assert guide is not None and guide["title"] == "Headache"
+          formatted = format_care_guide(guide)
+          assert "Paracetamol" in formatted and "(800)" not in formatted
           print("Backend CI smoke tests passed!")
           EOF
 
