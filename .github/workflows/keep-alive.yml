@@ -1,0 +1,18 @@
+name: Keep Deployment Alive
+
+on:
+  schedule:
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    name: Ping /health endpoint
+    if: vars.APP_HEALTH_URL != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping health endpoint
+        env:
+          APP_HEALTH_URL: ${{ vars.APP_HEALTH_URL }}
+        run: |
+          curl -fsS --max-time 30 "$APP_HEALTH_URL"
