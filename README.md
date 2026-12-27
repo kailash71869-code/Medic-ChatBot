@@ -3,8 +3,8 @@ title: Medic-ChatBot
 emoji: 🩺
 colorFrom: green
 colorTo: blue
-sdk: docker
-app_port: 8080
+sdk: gradio
+app_file: app.py
 pinned: false
 ---
 

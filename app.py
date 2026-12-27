@@ -23,22 +23,19 @@ warnings.filterwarnings("ignore")
 logging.getLogger("urllib3").setLevel(logging.ERROR)
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 
-from flask import Flask, jsonify, render_template, request, send_from_directory, session as flask_session
+from flask import Flask, Response, jsonify, render_template, request, send_from_directory, session as flask_session
 from werkzeug.security import check_password_hash, generate_password_hash
-from langchain_classic.chains.combine_documents import create_stuff_documents_chain
+from langchain_core.documents import Document
 from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_pinecone import PineconeVectorStore
 from waitress import serve
 
 from src.cache import ANSWER_CACHE_TTL, cache
 from src.helper import (
-    LocalSeq2SeqLLM,
     download_hugging_face_embeddings,
     get_active_model_info,
-    get_gemini_api_key,
-    load_llm,
 )
+from src.llm_router import LLMRequest, build_default_router
 from src.medical_answer import (
     SUPPORTED_LANGUAGES,
     clean_pdf_chunk,
@@ -51,7 +48,6 @@ from src.medical_answer import (
     strip_language_instruction,
     translate_markdown,
 )
-from src.prompt import seq2seq_prompt_template, system_prompt
 from src.train_from_history import (
     find_learned_answer,
     get_training_stats,
@@ -128,9 +124,7 @@ _rag_state: dict = {
     "initializing": False,
     "error": None,
     "docsearch": None,
-    "llm": None,
-    "qa_chain": None,
-    "is_local_seq2seq": False,
+    "router": build_default_router(temperature=0.3, max_new_tokens=600),
     "model_info": get_active_model_info(),
 }
 
@@ -237,21 +231,11 @@ def init_rag() -> None:
             embedding=embeddings,
         )
 
-        model_info = get_active_model_info()
-        logger.info("Loading LLM (%s)...", model_info["label"])
-        llm = load_llm(temperature=0.3, max_new_tokens=600)
-
-        is_local = isinstance(llm, LocalSeq2SeqLLM)
-        qa_chain = None
-        if not is_local:
-            prompt = ChatPromptTemplate.from_messages(
-                [
-                    ("system", system_prompt),
-                    MessagesPlaceholder("chat_history"),
-                    ("human", "{input}"),
-                ]
-            )
-            qa_chain = create_stuff_documents_chain(llm, prompt)
+        router = _rag_state["router"]
+        model_info = router.active_info()
+        logger.info("Warming up LLM router (active: %s)...", model_info["label"])
+        router.warmup()
+        model_info = router.active_info()
 
         _rag_state.update(
             {
@@ -259,13 +243,10 @@ def init_rag() -> None:
                 "initializing": False,
                 "error": None,
                 "docsearch": docsearch,
-                "llm": llm,
-                "qa_chain": qa_chain,
-                "is_local_seq2seq": is_local,
                 "model_info": model_info,
             }
         )
-        logger.info("RAG pipeline ready (%s).", model_info["label"])
+        logger.info("RAG pipeline ready (active: %s).", model_info["label"])
 
 
 def start_rag_warmup() -> None:
@@ -407,15 +388,17 @@ def format_chatgpt_fallback(msg: str, docs: list, web_result: tuple[str, str] | 
     return "\n\n".join(sections)
 
 
-def _get_cached_answer(msg: str, lang: str = "en") -> str | None:
-    key = f"answer:{lang}::" + " ".join(msg.lower().split())
-    value = cache.get_json(key)
+def _answer_cache_key(msg: str, lang: str = "en", scope: str = "auto") -> str:
+    return f"answer:{scope}:{lang}::" + " ".join(msg.lower().split())
+
+
+def _get_cached_answer(msg: str, lang: str = "en", scope: str = "auto") -> str | None:
+    value = cache.get_json(_answer_cache_key(msg, lang, scope))
     return value if isinstance(value, str) else None
 
 
-def _set_cached_answer(msg: str, answer: str, lang: str = "en") -> None:
-    key = f"answer:{lang}::" + " ".join(msg.lower().split())
-    cache.set_json(key, answer, ANSWER_CACHE_TTL)
+def _set_cached_answer(msg: str, answer: str, lang: str = "en", scope: str = "auto") -> None:
+    cache.set_json(_answer_cache_key(msg, lang, scope), answer, ANSWER_CACHE_TTL)
 
 
 def _finalize_language(text: str, target_lang: str, is_local: bool) -> str:
@@ -426,46 +409,61 @@ def _finalize_language(text: str, target_lang: str, is_local: bool) -> str:
     return text
 
 
-def run_rag_with_history(msg: str, chat_history: list, preferred_lang: str = "en") -> str:
+def run_rag_with_meta(
+    msg: str,
+    chat_history: list,
+    preferred_lang: str = "en",
+    mode: str = "auto",
+) -> tuple[str, dict]:
+    """Run RAG via the flexible multi-provider LLM router and return (answer, meta)."""
     target_lang = detect_requested_language(msg, preferred_lang)
     clean_msg = strip_language_instruction(msg)
+    requested_mode = (mode or "auto").strip().lower()
 
     conversational = get_conversational_reply(clean_msg)
     if conversational:
-        return _finalize_language(conversational, target_lang, is_local=True)
+        return _finalize_language(conversational, target_lang, is_local=True), {
+            "provider": "conversational",
+            "fallback_used": False,
+        }
 
     # Immediately reject clearly non-medical topics (e.g. "what is docker") before any RAG/model work
     if NON_MEDICAL_REGEX.search(clean_msg) and not MEDICAL_REGEX.search(clean_msg):
-        return _finalize_language(NON_MEDICAL_MSG, target_lang, is_local=True)
+        return _finalize_language(NON_MEDICAL_MSG, target_lang, is_local=True), {
+            "provider": "policy-filter",
+            "fallback_used": False,
+        }
 
-    # Fast path: serve structured ChatGPT-style care guides instantly in local mode
+    router = _rag_state["router"]
+    primary = router.primary_provider(requested_mode)
+    prefer_local_fastpath = primary is None or primary.is_local
+    cache_scope = "local" if prefer_local_fastpath else primary.name
+
+    # Fast path: serve structured ChatGPT-style care guides instantly in local/offline mode
     guide = find_care_guide(clean_msg)
-    model_is_gemini = bool(get_gemini_api_key())
-    if guide and not model_is_gemini:
-        cached = _get_cached_answer(clean_msg, target_lang)
+    if guide and prefer_local_fastpath:
+        cached = _get_cached_answer(clean_msg, target_lang, scope="local")
         if cached:
-            return cached
+            return cached, {"provider": "cache", "fallback_used": False}
         answer = format_care_guide(guide)
         answer = _finalize_language(answer, target_lang, is_local=True)
-        _set_cached_answer(clean_msg, answer, target_lang)
-        return answer
+        _set_cached_answer(clean_msg, answer, target_lang, scope="local")
+        return answer, {"provider": "care-guide", "fallback_used": False}
 
     if not chat_history:
-        cached = _get_cached_answer(clean_msg, target_lang)
+        cached = _get_cached_answer(clean_msg, target_lang, scope=cache_scope)
         if cached:
-            return cached
-        if not model_is_gemini:
+            return cached, {"provider": "cache", "fallback_used": False}
+        if prefer_local_fastpath:
             learned = find_learned_answer(clean_msg)
             if learned:
                 answer = _finalize_language(learned, target_lang, is_local=True)
-                _set_cached_answer(clean_msg, answer, target_lang)
-                return answer
+                _set_cached_answer(clean_msg, answer, target_lang, scope="local")
+                return answer, {"provider": "learned", "fallback_used": False}
 
     init_rag()
     docsearch = _rag_state["docsearch"]
-    llm = _rag_state["llm"]
-    qa_chain = _rag_state["qa_chain"]
-    is_local = _rag_state["is_local_seq2seq"]
+    router = _rag_state["router"]
 
     last_user_msg = ""
     has_medical_history = False
@@ -488,10 +486,13 @@ def run_rag_with_history(msg: str, chat_history: list, preferred_lang: str = "en
     top_score = float(docs_with_scores[0][1]) if docs_with_scores else 0.0
 
     if not is_medical_query(clean_msg, top_score, has_medical_history):
-        return _finalize_language(NON_MEDICAL_MSG, target_lang, is_local=True)
+        return _finalize_language(NON_MEDICAL_MSG, target_lang, is_local=True), {
+            "provider": "policy-filter",
+            "fallback_used": False,
+        }
 
     # Keep only clean prose chunks (strictly drop addresses, phone numbers, book lists)
-    clean_docs = []
+    clean_docs: list[Document] = []
     cleaned_texts: list[str] = []
     for doc in raw_docs:
         cleaned = clean_pdf_chunk(doc.page_content)
@@ -505,41 +506,41 @@ def run_rag_with_history(msg: str, chat_history: list, preferred_lang: str = "en
     web_result = search_medical_web(effective_msg)
 
     context_parts = cleaned_texts[:2]
+    chain_docs = list(clean_docs[:2])
     if web_result:
         context_parts.insert(0, web_result[0])
+        chain_docs.insert(0, Document(page_content=web_result[0]))
     context_text = "\n\n".join(context_parts)
 
-    if is_local:
-        if not context_text.strip():
-            final = format_chatgpt_fallback(effective_msg, clean_docs, web_result)
-            final = _finalize_language(final, target_lang, is_local=True)
-            if not chat_history:
-                _set_cached_answer(clean_msg, final, target_lang)
-            return final
-        prompt_text = seq2seq_prompt_template.format(context=context_text, input=effective_msg)
-        raw_answer = llm.invoke(prompt_text)
-        answer = clean_answer_text(str(raw_answer))
-    else:
-        lang_name = SUPPORTED_LANGUAGES.get(target_lang, "English")
-        lang_instruction = (
-            f"Respond ONLY in {lang_name}. Keep medical terms clear and natural in {lang_name}."
-            if target_lang != "en"
-            else "Respond in clear, natural English."
-        )
-        chain_docs = clean_docs[:2]
-        if web_result:
-            from langchain_core.documents import Document
+    lang_name = SUPPORTED_LANGUAGES.get(target_lang, "English")
+    lang_instruction = (
+        f"Respond ONLY in {lang_name}. Keep medical terms clear and natural in {lang_name}."
+        if target_lang != "en"
+        else "Respond in clear, natural English."
+    )
 
-            chain_docs = [Document(page_content=web_result[0])] + chain_docs
-        raw_answer = qa_chain.invoke(
-            {
-                "input": effective_msg,
-                "chat_history": chat_history,
-                "context": chain_docs,
-                "language_instruction": lang_instruction,
-            }
-        )
-        answer = clean_answer_text(str(raw_answer))
+    llm_request = LLMRequest(
+        question=effective_msg,
+        context_text=context_text,
+        docs=chain_docs,
+        chat_history=chat_history,
+        language_instruction=lang_instruction,
+    )
+
+    try:
+        result = router.generate(llm_request, mode=requested_mode)
+        answer = clean_answer_text(result.text)
+        used_provider = result.provider
+        is_local = result.is_local
+        fallback_used = result.fallback_used
+        failed_providers = result.failed_providers
+    except Exception:
+        logger.exception("All LLM providers failed — serving structured care-guide/web fallback.")
+        answer = ""
+        used_provider = "care-guide-fallback"
+        is_local = True
+        fallback_used = True
+        failed_providers = []
 
     if is_low_quality_answer(answer):
         final = format_chatgpt_fallback(effective_msg, clean_docs, web_result, partial_answer="")
@@ -554,9 +555,26 @@ def run_rag_with_history(msg: str, chat_history: list, preferred_lang: str = "en
         final = answer
 
     final = _finalize_language(final, target_lang, is_local=is_local)
-    if not chat_history:
-        _set_cached_answer(clean_msg, final, target_lang)
-    return final
+    # Cache only non-fallback answers so a temporary outage never shadows the primary provider.
+    if not chat_history and not fallback_used:
+        result_scope = "local" if is_local else used_provider
+        _set_cached_answer(clean_msg, final, target_lang, scope=result_scope)
+
+    return final, {
+        "provider": used_provider,
+        "fallback_used": fallback_used,
+        "failed_providers": failed_providers,
+    }
+
+
+def run_rag_with_history(
+    msg: str,
+    chat_history: list,
+    preferred_lang: str = "en",
+    mode: str = "auto",
+) -> str:
+    answer, _ = run_rag_with_meta(msg, chat_history, preferred_lang=preferred_lang, mode=mode)
+    return answer
 
 
 def _atomic_write_json(target: Path, data: dict) -> None:
@@ -669,13 +687,15 @@ def index():
 
 @app.route("/health")
 def health():
+    router = _rag_state["router"]
     return jsonify(
         {
             "status": "ok",
             "rag_ready": _rag_state["initialized"],
             "initializing": _rag_state["initializing"],
             "rag_error": _rag_state["error"],
-            "model": _rag_state["model_info"],
+            "model": router.active_info(),
+            "llm": router.status(),
             "cache": cache.status(),
         }
     )
@@ -915,12 +935,14 @@ def chat():
     session_id = request.form.get("session_id")
     regenerate = request.form.get("regenerate") == "true"
     preferred_lang = request.form.get("language") or "en"
+    mode = request.form.get("mode") or "auto"
 
     if not msg:
         json_data = request.get_json(silent=True) or {}
         msg = json_data.get("msg") or request.args.get("msg", "")
         session_id = session_id or json_data.get("session_id") or request.args.get("session_id")
         preferred_lang = json_data.get("language") or request.args.get("language") or preferred_lang
+        mode = json_data.get("mode") or request.args.get("mode") or mode
         if "regenerate" in json_data:
             regenerate = bool(json_data.get("regenerate"))
 
@@ -930,6 +952,9 @@ def chat():
 
     session_id = str(session_id or "default").strip()[:100]
     preferred_lang = str(preferred_lang or "en").strip()
+    mode = str(mode or "auto").strip().lower()
+    if mode not in ("auto", "local", "private", "cloud", "gemini"):
+        mode = "auto"
     user = get_current_user()
     user_id = user["id"] if user else None
 
@@ -952,7 +977,12 @@ def chat():
         chat_history = to_langchain_messages(prior_turns)
 
     try:
-        answer = run_rag_with_history(msg, chat_history, preferred_lang=preferred_lang)
+        answer, meta = run_rag_with_meta(
+            msg,
+            chat_history,
+            preferred_lang=preferred_lang,
+            mode=mode,
+        )
     except Exception:
         logger.exception("Error while generating medical response")
         return "Sorry, the assistant encountered a backend error. Please check your API keys and server logs.", 500
@@ -981,7 +1011,10 @@ def chat():
         all_history[session_id] = chat_session
         save_all_history(all_history)
 
-    return answer
+    resp = Response(answer, mimetype="text/plain; charset=utf-8")
+    resp.headers["X-LLM-Provider"] = str(meta.get("provider", "unknown"))
+    resp.headers["X-LLM-Fallback"] = "true" if meta.get("fallback_used") else "false"
+    return resp
 
 
 @app.route("/<path:filename>")
@@ -994,7 +1027,8 @@ def static_root_files(filename: str):
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "8080"))
+    default_port = "7860" if os.environ.get("SPACE_ID") else "8080"
+    port = int(os.environ.get("PORT", default_port))
     start_rag_warmup()
     print(f"Medic-ChatBot running at http://localhost:{port} (warming up AI models in background)", flush=True)
     serve(app, host="0.0.0.0", port=port)
